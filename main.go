@@ -20,8 +20,6 @@ func menu() *mygo.Menu {
 			{Role: mygo.RoleAbout},
 			updater.MenuItem(),
 			mygo.Separator(),
-			{Label: "Settings…", Accelerator: "CmdOrCtrl+,", Click: command("settings")},
-			mygo.Separator(),
 			{Role: mygo.RoleServices},
 			mygo.Separator(),
 			{Role: mygo.RoleHide},
@@ -38,8 +36,6 @@ func menu() *mygo.Menu {
 			{Label: "Show in Finder", Accelerator: "CmdOrCtrl+Shift+R", Click: command("reveal")},
 			mygo.Separator(),
 			{Label: "Move to Trash", Accelerator: "CmdOrCtrl+Backspace", Click: command("trash")},
-			mygo.Separator(),
-			{Label: "Describe with AI", Accelerator: "CmdOrCtrl+Shift+D", Click: command("describe")},
 			mygo.Separator(),
 			{Role: mygo.RoleClose},
 		}},
@@ -68,7 +64,6 @@ func main() {
 	mygo.Use(updater.Plugin)
 	lib := newLibrary()
 	mygo.Bind(lib)
-	mygo.Bind(lib.ai)
 	if err := mygo.Protocol.Handle("eagle", mediaHandler{lib}); err != nil {
 		log.Fatal(err)
 	}
