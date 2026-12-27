@@ -99,6 +99,15 @@ export interface Snapshot {
   images: Image[];
 }
 
+/**
+ * Trashed is what Trash did: the IDs of the images moved, and why others
+ * weren't, "" when all were.
+ */
+export interface Trashed {
+  moved: string[];
+  problem: string;
+}
+
 // ---- Services ----
 
 /**
@@ -133,7 +142,10 @@ export const Library = {
   removeTag: bind<[string[], string], void>("Library.RemoveTag", (ids: string[], tag: string) => [ids, tag]),
   /** Rescan lists a folder again and indexes what changed. */
   rescan: bind<[string], void>("Library.Rescan", (id: string) => [id]),
-  /** Restore puts images Trash moved back where they were. */
+  /**
+   * Restore puts images Trash moved back where they were. It never replaces a
+   * file that has taken an image's place since: that image stays in the Trash.
+   */
   restore: bind<[string[]], void>("Library.Restore", (ids: string[]) => [ids]),
   /** Reveal shows an image in Finder. */
   reveal: bind<[string], void>("Library.Reveal", (id: string) => [id]),
@@ -144,10 +156,10 @@ export const Library = {
   /** Snapshot returns the library as it is now. */
   snapshot: bind<[], Snapshot>("Library.Snapshot", () => []),
   /**
-   * Trash moves images to the Trash after the user confirms, and returns
-   * the IDs of those moved. Restore puts them back.
+   * Trash moves images to the Trash after the user confirms. Restore puts
+   * those moved back.
    */
-  trash: bind<[string[]], string[]>("Library.Trash", (ids: string[]) => [ids]),
+  trash: bind<[string[]], Trashed>("Library.Trash", (ids: string[]) => [ids]),
 } as const;
 
 // ---- Events ----

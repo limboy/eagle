@@ -69,8 +69,10 @@ const (
 	previewSize = 3200 // longest edge of viewer previews of non-web formats
 )
 
-// readDimensions returns the displayed size of the image at path: its
-// pixel size, with width and height swapped when its orientation turns it.
+// readDimensions returns the size of the image at path as far as its header
+// tells it quickly: for JPEG the displayed size, with width and height swapped
+// when its orientation turns it; for other formats the stored size, which
+// displayedDimensions puts right once there is a thumbnail.
 func readDimensions(path string, kind Kind) (int, int, error) {
 	if goDecodable[kind] {
 		f, err := os.Open(path)
@@ -78,35 +80,69 @@ func readDimensions(path string, kind Kind) (int, int, error) {
 			return 0, 0, err
 		}
 		defer f.Close()
-		br := bufio.NewReader(f)
 		orientation := 1
+		br := bufio.NewReader(f)
 		if kind == KindJPG {
-			head, _ := br.Peek(128 * 1024)
+			// The buffer must hold the whole EXIF segment, up to 64 KB with an
+			// embedded thumbnail: Peek returns no more than the buffer's size.
+			br = bufio.NewReaderSize(f, jpegHeadSize)
+			head, _ := br.Peek(jpegHeadSize)
 			orientation = jpegOrientation(head)
 		}
 		cfg, _, err := image.DecodeConfig(br)
 		if err == nil {
-			if orientation >= 5 && orientation <= 8 {
-				return cfg.Height, cfg.Width, nil
-			}
-			return cfg.Width, cfg.Height, nil
+			w, h := turned(cfg.Width, cfg.Height, orientation)
+			return w, h, nil
 		}
 	}
 	return sipsDimensions(path)
 }
 
-// sipsDimensions asks macOS's ImageIO, through sips, for the size of formats
-// Go can't read, such as HEIC and camera RAW.
+// displayedDimensions returns the displayed size of the image at path. sips
+// doesn't tell the orientation of the file, but it copies it to the
+// thumbnails it makes, so that of thumb is used for formats other than JPEG.
+func displayedDimensions(path string, kind Kind, thumb string) (int, int, error) {
+	w, h, err := readDimensions(path, kind)
+	if err != nil || kind == KindJPG {
+		return w, h, err
+	}
+	f, err := os.Open(thumb)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer f.Close()
+	head, err := io.ReadAll(io.LimitReader(f, jpegHeadSize))
+	if err != nil {
+		return 0, 0, err
+	}
+	w, h = turned(w, h, jpegOrientation(head))
+	return w, h, nil
+}
+
+// jpegHeadSize is how much of a JPEG file is searched for its orientation.
+const jpegHeadSize = 128 * 1024
+
+// turned swaps width and height for the EXIF orientations that turn an image
+// a quarter.
+func turned(w, h, orientation int) (int, int) {
+	if orientation >= 5 && orientation <= 8 {
+		return h, w
+	}
+	return w, h
+}
+
+// sipsDimensions asks macOS's ImageIO, through sips, for the stored size of
+// formats Go can't read, such as HEIC and camera RAW. Its orientation isn't
+// applied: sips doesn't report it.
 func sipsDimensions(path string) (int, int, error) {
 	if runtime.GOOS != "darwin" {
 		return 0, 0, errors.New("unsupported image format")
 	}
-	out, err := exec.Command("sips", "-g", "pixelWidth", "-g", "pixelHeight", "-g", "orientation", path).Output()
+	out, err := exec.Command("sips", "-g", "pixelWidth", "-g", "pixelHeight", path).Output()
 	if err != nil {
 		return 0, 0, err
 	}
 	var w, h int
-	orientation := 1
 	for _, line := range strings.Split(string(out), "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), ":")
 		if !ok {
@@ -118,15 +154,10 @@ func sipsDimensions(path string) (int, int, error) {
 			w, _ = strconv.Atoi(v)
 		case "pixelHeight":
 			h, _ = strconv.Atoi(v)
-		case "orientation":
-			orientation, _ = strconv.Atoi(v)
 		}
 	}
 	if w == 0 || h == 0 {
 		return 0, 0, errors.New("no image size")
-	}
-	if orientation >= 5 && orientation <= 8 {
-		w, h = h, w
 	}
 	return w, h, nil
 }

@@ -65,7 +65,7 @@ The images appear with their captions as soon as they're downloaded. Sidecars ar
 | ⇧⌘F | Show or hide the filter bar |
 | ⌘I | Show or hide the inspector |
 
-In the viewer: ← → move between images, + − zoom, 0 fits the image to the window, 1 shows it at actual size, I toggles the info panel, and Esc or Space closes it.
+In the viewer: ← → move between images, + − zoom, 0 fits the image to the window, 1 shows it at actual size, I toggles the info panel, ⌘⌫ moves the image on show to the Trash, and Esc or Space closes it.
 
 ⌘-click or ⇧-click a colour swatch to filter by several colours at once.
 
@@ -140,4 +140,4 @@ The [Release workflow](.github/workflows/release.yml) then builds a universal ap
 | `.github/workflows/release.yml` | Builds, signs, notarizes and publishes a release when a version tag is pushed |
 | `CHANGELOG.md` | Release notes, one section per version |
 
-The library (folders, ratings, favourites and tags) is saved in `~/Library/Application Support/Eagle/library.json`. Thumbnails, previews and the index are kept in `~/Library/Caches/Eagle/`. Ratings and tags live in Eagle's library, not in your image files. Development builds use `Eagle Dev` in place of `Eagle` for both folders.
+The library (folders, ratings, favourites and tags) is saved in `~/Library/Application Support/Eagle/library.json`. The save before the last is kept next to it as `library.json.bak`, which Eagle opens if the library file is damaged. Thumbnails, previews and the index are kept in `~/Library/Caches/Eagle/`. Ratings and tags live in Eagle's library, not in your image files. Development builds use `Eagle Dev` in place of `Eagle` for both folders.

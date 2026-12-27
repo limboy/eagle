@@ -119,7 +119,13 @@ type meta struct {
 	Tags     []string `json:"tags,omitempty"`
 }
 
+// cacheVersion marks index entries whose size is right. Entries of version 0
+// may have width and height swapped for images turned by their orientation;
+// their sizes are read again, their palettes kept.
+const cacheVersion = 1
+
 type cached struct {
+	V       int       `json:"v,omitempty"`
 	W       int       `json:"w"`
 	H       int       `json:"h"`
 	Palette []string  `json:"p,omitempty"`
@@ -163,6 +169,18 @@ type Library struct {
 	trashed  map[string]trashedFile
 	pending  map[string]chan struct{}
 
+	// edits counts changes to ratings, favorites and tags, so a scan can tell
+	// whether the list it sent was overtaken by one.
+	edits int
+
+	// notice tells the user about trouble reading the saved library, and
+	// readOnly keeps a library file that couldn't be read from being replaced.
+	notice   string
+	readOnly bool
+
+	// saveMu keeps two saves from writing the same file at once. It is taken
+	// before mu.
+	saveMu     sync.Mutex
 	saveTimer  *time.Timer
 	cacheTimer *time.Timer
 	// work limits how many images indexing converts at once, and onDemand
@@ -204,14 +222,15 @@ func (l *Library) start() {
 	_ = os.MkdirAll(data, 0o755)
 	_ = os.MkdirAll(cache, 0o755)
 
-	var saved savedLibrary
-	if b, err := os.ReadFile(filepath.Join(data, "library.json")); err == nil {
-		_ = json.Unmarshal(b, &saved)
+	saved, notice, readOnly := loadLibrary(data)
+	if notice != "" {
+		log.Printf("eagle: %s", notice)
 	}
 	if b, err := os.ReadFile(filepath.Join(cache, "index.json")); err == nil {
 		_ = json.Unmarshal(b, &l.cache)
 	}
 	l.mu.Lock()
+	l.notice, l.readOnly = notice, readOnly
 	if saved.Meta != nil {
 		l.meta = saved.Meta
 	}
@@ -223,6 +242,33 @@ func (l *Library) start() {
 	for _, f := range folders {
 		go l.scan(f.ID)
 	}
+}
+
+// loadLibrary reads the library saved in dir. A damaged file is set aside,
+// never replaced, and the backup of the save before it is used instead; notice
+// then tells the user what happened. readOnly is true when the file is there
+// but can't be read or set aside, so saving must not replace it.
+func loadLibrary(dir string) (saved savedLibrary, notice string, readOnly bool) {
+	path := filepath.Join(dir, "library.json")
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return savedLibrary{}, "", false
+	}
+	if err != nil {
+		return savedLibrary{}, fmt.Sprintf("Your library couldn't be read (%v). Changes won't be saved until Eagle can read it again.", err), true
+	}
+	if err := json.Unmarshal(b, &saved); err == nil {
+		return saved, "", false
+	}
+	aside := filepath.Join(dir, "library.damaged-"+time.Now().Format("20060102-150405")+".json")
+	if err := os.Rename(path, aside); err != nil {
+		return savedLibrary{}, fmt.Sprintf("Your library is damaged and couldn't be set aside (%v). Changes won't be saved.", err), true
+	}
+	var backup savedLibrary
+	if b, err := os.ReadFile(path + ".bak"); err == nil && json.Unmarshal(b, &backup) == nil {
+		return backup, fmt.Sprintf("Your library file was damaged, so Eagle opened its last backup. The most recent change may be missing. The damaged file was kept as %s.", filepath.Base(aside)), false
+	}
+	return savedLibrary{}, fmt.Sprintf("Your library file was damaged and there was no backup, so Eagle started a new library. The damaged file was kept as %s.", filepath.Base(aside)), false
 }
 
 // ---- pages call these ----
@@ -414,11 +460,18 @@ func (l *Library) QuickLook(id string) error {
 	return mygo.Shell.PreviewItem(p)
 }
 
-// Trash moves images to the Trash after the user confirms, and returns
-// the IDs of those moved. Restore puts them back.
-func (l *Library) Trash(ctx context.Context, ids []string) ([]string, error) {
+// Trashed is what Trash did: the IDs of the images moved, and why others
+// weren't, "" when all were.
+type Trashed struct {
+	Moved   []string `json:"moved"`
+	Problem string   `json:"problem"`
+}
+
+// Trash moves images to the Trash after the user confirms. Restore puts
+// those moved back.
+func (l *Library) Trash(ctx context.Context, ids []string) (Trashed, error) {
 	if len(ids) == 0 {
-		return nil, nil
+		return Trashed{}, nil
 	}
 	msg := "Move 1 image to the Trash?"
 	if len(ids) > 1 {
@@ -435,8 +488,15 @@ func (l *Library) Trash(ctx context.Context, ids []string) ([]string, error) {
 		DestructiveButtons: []int{0},
 	})
 	if err != nil || res.Button != 0 {
-		return nil, err
+		return Trashed{}, err
 	}
+	return l.trash(ids, mygo.Shell.TrashItemResult), nil
+}
+
+// trash moves images to the Trash with move, which returns where a file
+// landed. Images that can't be moved don't hide the ones that were: those
+// must stay undoable.
+func (l *Library) trash(ids []string, move func(string) (string, error)) Trashed {
 	var moved []string
 	touched := map[string]bool{}
 	var errs []error
@@ -447,7 +507,7 @@ func (l *Library) Trash(ctx context.Context, ids []string) ([]string, error) {
 		if img == nil {
 			continue
 		}
-		where, err := mygo.Shell.TrashItemResult(img.Path)
+		where, err := move(img.Path)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -461,25 +521,39 @@ func (l *Library) Trash(ctx context.Context, ids []string) ([]string, error) {
 	for f := range touched {
 		go l.scan(f)
 	}
-	return moved, errors.Join(errs...)
+	t := Trashed{Moved: moved}
+	if err := errors.Join(errs...); err != nil {
+		t.Problem = err.Error()
+	}
+	return t
 }
 
-// Restore puts images Trash moved back where they were.
+// Restore puts images Trash moved back where they were. It never replaces a
+// file that has taken an image's place since: that image stays in the Trash.
 func (l *Library) Restore(ids []string) error {
 	var errs []error
 	touched := map[string]bool{}
 	for _, id := range ids {
 		l.mu.Lock()
 		t, ok := l.trashed[id]
-		delete(l.trashed, id)
 		l.mu.Unlock()
 		if !ok || t.trashed == "" {
+			continue
+		}
+		if _, err := os.Lstat(t.original); err == nil {
+			errs = append(errs, fmt.Errorf("%s stays in the Trash: another file with its name is in its folder now", filepath.Base(t.original)))
+			continue
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
 			continue
 		}
 		if err := os.Rename(t.trashed, t.original); err != nil {
 			errs = append(errs, err)
 			continue
 		}
+		l.mu.Lock()
+		delete(l.trashed, id)
+		l.mu.Unlock()
 		touched[t.folder] = true
 	}
 	for f := range touched {
@@ -651,10 +725,6 @@ func (l *Library) scan(id string) {
 		}
 		l.mu.Lock()
 		c := l.cache[img.Version]
-		if m := l.meta[img.ID]; m != nil {
-			img.Rating, img.Favorite = m.Rating, m.Favorite
-			img.Tags = append([]string{}, m.Tags...)
-		}
 		l.mu.Unlock()
 		if c != nil {
 			l.applyCache(img, c)
@@ -689,12 +759,17 @@ func (l *Library) scan(id string) {
 		delete(l.images, old)
 	}
 	f.ids = f.ids[:0]
-	list := make([]Image, len(images))
-	for i, img := range images {
+	for _, img := range images {
+		// Read only now, so a rating given while the folder was being listed
+		// isn't lost.
+		if m := l.meta[img.ID]; m != nil {
+			img.Rating, img.Favorite = m.Rating, m.Favorite
+			img.Tags = append([]string{}, m.Tags...)
+		}
 		l.images[img.ID] = img
 		f.ids = append(f.ids, img.ID)
-		list[i] = *img
-		if img.Width == 0 || len(img.Palette) == 0 || !fileExists(l.thumbPath(img)) {
+		c := l.cache[img.Version]
+		if c == nil || c.V < cacheVersion || img.Width == 0 || len(img.Palette) == 0 || !fileExists(l.thumbPath(img)) {
 			todo = append(todo, img)
 		}
 	}
@@ -707,12 +782,34 @@ func (l *Library) scan(id string) {
 	}
 	folders := l.foldersLocked()
 	l.mu.Unlock()
-	_ = ImagesChanged.Broadcast(FolderImages{Folder: id, Images: list})
+	l.sendImages(ctx, id, images)
 	_ = FoldersChanged.Broadcast(folders)
 
 	go l.watch(ctx, id, root)
 	if len(todo) > 0 {
 		l.index(ctx, id, todo)
+	}
+}
+
+// sendImages sends pages every image of a folder. Encoding a large folder
+// takes a while; when the user rates or tags something meanwhile, the list is
+// already old when it arrives, so it is sent again.
+func (l *Library) sendImages(ctx context.Context, id string, images []*Image) {
+	list := make([]Image, len(images))
+	for ctx.Err() == nil {
+		l.mu.Lock()
+		edits := l.edits
+		for i, img := range images {
+			list[i] = *img
+		}
+		l.mu.Unlock()
+		_ = ImagesChanged.Broadcast(FolderImages{Folder: id, Images: list})
+		l.mu.Lock()
+		done := l.edits == edits
+		l.mu.Unlock()
+		if done {
+			return
+		}
 	}
 }
 
@@ -771,21 +868,23 @@ func (l *Library) indexOne(img *Image) {
 	if err != nil {
 		return
 	}
+	l.mu.Lock()
 	w, h := img.Width, img.Height
-	if w == 0 || h == 0 {
-		if dw, dh, err := sipsDimensions(img.Path); err == nil {
-			w, h = dw, dh
-		}
+	old := l.cache[img.Version]
+	l.mu.Unlock()
+	if dw, dh, err := displayedDimensions(img.Path, img.Kind, thumb); err == nil {
+		w, h = dw, dh
 	}
-	var palette []Swatch
-	if f, err := os.Open(thumb); err == nil {
-		palette, _ = extractPalette(f)
+	c := &cached{V: cacheVersion, W: w, H: h}
+	if old != nil && len(old.Palette) > 0 {
+		c.Palette, c.Weights = old.Palette, old.Weights
+	} else if f, err := os.Open(thumb); err == nil {
+		palette, _ := extractPalette(f)
 		f.Close()
-	}
-	c := &cached{W: w, H: h}
-	for _, s := range palette {
-		c.Palette = append(c.Palette, s.Hex)
-		c.Weights = append(c.Weights, s.Weight)
+		for _, s := range palette {
+			c.Palette = append(c.Palette, s.Hex)
+			c.Weights = append(c.Weights, s.Weight)
+		}
 	}
 	l.mu.Lock()
 	l.cache[img.Version] = c
@@ -889,6 +988,7 @@ func (l *Library) editMeta(ids []string, fn func(*meta, *Image)) {
 			delete(l.meta, id)
 		}
 	}
+	l.edits++
 	l.saveLocked()
 }
 
@@ -903,13 +1003,15 @@ func (l *Library) pathOf(id string) (string, error) {
 }
 
 func (l *Library) saveLocked() {
-	if l.dataDir == "" {
+	if l.dataDir == "" || l.readOnly {
 		return
 	}
 	if l.saveTimer != nil {
 		l.saveTimer.Stop()
 	}
 	l.saveTimer = time.AfterFunc(300*time.Millisecond, func() {
+		l.saveMu.Lock()
+		defer l.saveMu.Unlock()
 		l.mu.Lock()
 		s := savedLibrary{Meta: l.meta}
 		for _, f := range l.folders {
@@ -918,7 +1020,12 @@ func (l *Library) saveLocked() {
 		b, err := json.MarshalIndent(s, "", "  ")
 		l.mu.Unlock()
 		if err == nil {
-			writeFileAtomic(filepath.Join(l.dataDir, "library.json"), b)
+			path := filepath.Join(l.dataDir, "library.json")
+			// Keep the save before this one, for loadLibrary.
+			if old, err := os.ReadFile(path); err == nil {
+				writeFileAtomic(path+".bak", old)
+			}
+			writeFileAtomic(path, b)
 		}
 	})
 }
@@ -929,6 +1036,8 @@ func (l *Library) saveCache() {
 		l.cacheTimer.Stop()
 	}
 	l.cacheTimer = time.AfterFunc(time.Second, func() {
+		l.saveMu.Lock()
+		defer l.saveMu.Unlock()
 		l.mu.Lock()
 		b, err := json.Marshal(l.cache)
 		l.mu.Unlock()
@@ -939,13 +1048,28 @@ func (l *Library) saveCache() {
 	l.mu.Unlock()
 }
 
+// writeFileAtomic replaces the file at path with b, all of it or, when
+// something goes wrong, none of it.
 func writeFileAtomic(path string, b []byte) {
 	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+	if err := writeSynced(tmp, b); err != nil {
 		log.Printf("eagle: save %s: %v", path, err)
 		return
 	}
-	_ = os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		log.Printf("eagle: save %s: %v", path, err)
+	}
+}
+
+// writeSynced writes a file and waits until it is on disk, so a crash right
+// after can't leave it empty under its final name.
+func writeSynced(path string, b []byte) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	return errors.Join(err, f.Sync(), f.Close())
 }
 
 func fileExists(p string) bool {

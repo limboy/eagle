@@ -54,6 +54,11 @@ function groupLabel(ms: number): string {
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^mygo: /, "");
 const fail = (e: unknown) => toast(errorMessage(e));
 
+/** Whether a key press belongs to an input method, such as the Return that
+ * picks a Chinese or Japanese word. WebKit reports that one after the
+ * composition ended, with only the key code to tell. */
+const isIME = (e: KeyboardEvent) => e.isComposing || e.keyCode === 229;
+
 function hash(s: string): number {
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (Math.imul(h, 31) + s.charCodeAt(i)) | 0;
@@ -306,15 +311,42 @@ function flush() {
   const d = new Set(dirty);
   dirty.clear();
   const all = d.has("all");
+  // A part that is held keeps its elements, and is rendered once let go.
+  const free = (p: Part) => {
+    if (held !== p && !(p === "inspector" && composingTag)) return true;
+    dirty.add(p);
+    return false;
+  };
   if (all || d.has("chrome")) renderChrome();
-  if (all || d.has("sidebar")) renderSidebar();
-  if (all || d.has("toolbar")) renderToolbar();
-  if (all || d.has("filterbar")) renderFilterbar();
+  if ((all || d.has("sidebar")) && free("sidebar")) renderSidebar();
+  if ((all || d.has("toolbar")) && free("toolbar")) renderToolbar();
+  if ((all || d.has("filterbar")) && free("filterbar")) renderFilterbar();
   if (all || d.has("grid")) renderGrid();
   if (all || d.has("grid") || d.has("selection")) renderSelection();
-  if (all || d.has("inspector") || d.has("selection")) renderInspector();
+  if ((all || d.has("inspector") || d.has("selection")) && free("inspector")) renderInspector();
   if (all || d.has("status") || d.has("selection")) renderStatus();
 }
+
+// Rendering replaces a part's elements, and a button replaced between the
+// press and the release of the mouse gets no click. While a folder is indexed
+// that is several times a second, so the part under a pressed mouse waits.
+const HOLDS: [string, Part][] = [["#sidebar", "sidebar"], [".toolbar", "toolbar"], ["#filterbar", "filterbar"], ["#inspector", "inspector"]];
+let held: Part | null = null;
+/** Whether an input method is composing in the tag field; replacing the field
+ * would cut the word short. */
+let composingTag = false;
+window.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  held = HOLDS.find(([sel]) => (e.target as HTMLElement).closest(sel))?.[1] ?? null;
+}, true);
+function release() {
+  held = null;
+  if (dirty.size) schedule();
+}
+// The click comes right after the release: let it find its button first.
+window.addEventListener("pointerup", () => setTimeout(release), true);
+window.addEventListener("pointercancel", release, true);
+window.addEventListener("blur", release);
 
 const win = $("#window");
 const content = $("#content");
@@ -524,11 +556,17 @@ $("#layout-justified").addEventListener("click", () => setLayout("justified"));
 $("#layout-grid").addEventListener("click", () => setLayout("grid"));
 zoomInput.addEventListener("input", () => setZoom(Number(zoomInput.value)));
 $("#toggle-inspector").addEventListener("click", () => toggleInspector());
-search.addEventListener("input", () => {
+function searchChanged() {
   S.f.query = search.value.trim();
   refresh();
+}
+// Half-typed words of an input method aren't searched for.
+search.addEventListener("input", (e) => {
+  if (!(e as InputEvent).isComposing) searchChanged();
 });
+search.addEventListener("compositionend", searchChanged);
 search.addEventListener("keydown", (e) => {
+  if (isIME(e)) return;
   if (e.key === "Escape") {
     if (search.value) {
       search.value = "";
@@ -1223,17 +1261,32 @@ async function copyText(text: string) {
 
 // ---------------------------------------------------------------- editing
 
+/** Images with edits Go hasn't confirmed yet, and how many each. A folder
+ * listed meanwhile still has their old ratings and tags. */
+const editing = new Map<string, number>();
+function saveEdit(imgs: Image[], save: (ids: string[]) => Promise<void>) {
+  const ids = imgs.map((i) => i.id);
+  for (const id of ids) editing.set(id, (editing.get(id) ?? 0) + 1);
+  save(ids).catch(fail).finally(() => {
+    for (const id of ids) {
+      const n = editing.get(id)! - 1;
+      if (n) editing.set(id, n);
+      else editing.delete(id);
+    }
+  });
+}
+
 function setRating(imgs: Image[], rating: number) {
   if (!imgs.length) return;
   for (const i of imgs) i.rating = rating;
-  Library.setRating(imgs.map((i) => i.id), rating).catch(fail);
+  saveEdit(imgs, (ids) => Library.setRating(ids, rating));
   refresh();
 }
 
 function setFavorite(imgs: Image[], favorite: boolean) {
   if (!imgs.length) return;
   for (const i of imgs) i.favorite = favorite;
-  Library.setFavorite(imgs.map((i) => i.id), favorite).catch(fail);
+  saveEdit(imgs, (ids) => Library.setFavorite(ids, favorite));
   refresh();
   if (viewer.open) renderViewerChrome();
 }
@@ -1242,24 +1295,29 @@ function addTag(imgs: Image[], tag: string) {
   tag = tag.trim().toLowerCase();
   if (!tag || !imgs.length) return;
   for (const i of imgs) if (!i.tags.includes(tag)) i.tags = [...i.tags, tag];
-  Library.addTag(imgs.map((i) => i.id), tag).catch(fail);
-  refocusTagInput = true;
+  saveEdit(imgs, (ids) => Library.addTag(ids, tag));
   refresh();
 }
 
 function removeTag(imgs: Image[], tag: string) {
   for (const i of imgs) i.tags = i.tags.filter((t) => t !== tag);
-  Library.removeTag(imgs.map((i) => i.id), tag).catch(fail);
+  saveEdit(imgs, (ids) => Library.removeTag(ids, tag));
   refresh();
 }
 
 async function trash() {
-  const ids = [...S.selection];
+  // In the viewer, only the image it shows: the rest of the selection is out
+  // of sight.
+  const ids = viewer.open ? viewer.ids.slice(viewer.i, viewer.i + 1) : [...S.selection];
   if (!ids.length) return;
   try {
-    const moved = await Library.trash(ids);
-    if (!moved.length) return;
-    toast(`Moved ${plural(moved.length, "image")} to the Trash`, {
+    const { moved, problem } = await Library.trash(ids);
+    if (!moved.length) {
+      if (problem) toast(problem);
+      return;
+    }
+    const left = problem ? `. ${fmtInt(ids.length - moved.length)} couldn't be moved` : "";
+    toast(`Moved ${plural(moved.length, "image")} to the Trash${left}`, {
       label: "Undo",
       run: () => Library.restore(moved).catch(fail),
     });
@@ -1343,23 +1401,35 @@ function captionSection(img: Image): string {
 
 // ---------------------------------------------------------------- inspector
 
-let refocusTagInput = false;
+/** The images the inspector shows, to tell whether a tag being typed is still
+ * meant for them. */
+let inspected: string[] = [];
 
 function renderInspector() {
   const el = $("#inspector");
+  const typed = el.querySelector<HTMLInputElement>("input[data-act=tag]");
+  const typing = typed !== null && document.activeElement === typed;
+  const before = inspected;
+  inspected = [];
   if (!S.inspector || isWelcome()) {
     el.innerHTML = "";
     return;
   }
   const sel = selected();
+  inspected = sel.map((i) => i.id);
   let html: string;
   if (sel.length === 1) html = inspectOne(sel[0]!);
   else if (sel.length > 1) html = inspectMany(sel);
   else html = inspectView();
   el.innerHTML = `<div class="ins">${html}</div>`;
-  if (refocusTagInput) {
-    refocusTagInput = false;
-    el.querySelector<HTMLInputElement>("input[data-act=tag]")?.focus();
+  // A tag half typed stays, and so does the focus: without it the next keys
+  // would rate the image or make it a favorite.
+  const input = el.querySelector<HTMLInputElement>("input[data-act=tag]");
+  if (!typed || !input || before.length !== inspected.length || before.some((id, i) => id !== inspected[i])) return;
+  input.value = typed.value;
+  if (typing) {
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(typed.selectionStart, typed.selectionEnd);
   }
 }
 
@@ -1507,14 +1577,22 @@ $("#inspector").addEventListener("click", (e) => {
 });
 $("#inspector").addEventListener("keydown", (e) => {
   const input = e.target as HTMLInputElement;
-  if (input.dataset.act !== "tag") return;
+  if (input.dataset.act !== "tag" || isIME(e)) return;
   if (e.key === "Enter") {
-    addTag(selected(), input.value);
+    const tag = input.value;
+    input.value = "";
+    addTag(selected(), tag);
   } else if (e.key === "Escape") {
     input.value = "";
     input.blur();
     e.stopPropagation();
   }
+});
+
+$("#inspector").addEventListener("compositionstart", () => (composingTag = true));
+$("#inspector").addEventListener("compositionend", () => {
+  composingTag = false;
+  if (dirty.size) schedule();
 });
 
 function colorDistance(a: string, b: string): number {
@@ -1639,7 +1717,7 @@ function showCurrent() {
   photo.src = thumbURL(img);
   const full = new window.Image();
   full.onload = () => {
-    if (current() !== img) return;
+    if (viewer.ids[viewer.i] !== img.id || !viewer.open) return;
     // A preview of a HEIC or RAW file can be smaller than the original:
     // zoom is measured against the original's size when it is known.
     if (!img.width) viewer.natural = { w: full.naturalWidth, h: full.naturalHeight };
@@ -1654,6 +1732,21 @@ function showCurrent() {
     S.selection = new Set([img.id]);
     S.focus = S.anchor = img.id;
   }
+}
+
+/** Drops images that are gone from the library from the viewer. When the one
+ * on show is, the next takes its place. */
+function syncViewer() {
+  if (!viewer.open) return;
+  const shown = viewer.ids[viewer.i]!;
+  const before = viewer.ids.slice(0, viewer.i).filter((id) => S.images.has(id)).length;
+  const ids = viewer.ids.filter((id) => S.images.has(id));
+  if (ids.length === viewer.ids.length) return renderViewerChrome();
+  viewer.ids = ids;
+  viewer.i = clamp(before, 0, Math.max(0, ids.length - 1));
+  if (ids[viewer.i] !== shown) return showCurrent();
+  renderViewerChrome();
+  renderFilmstrip();
 }
 
 function renderViewerChrome() {
@@ -1882,7 +1975,7 @@ function runCommand(cmd: string) {
     if (cmd === "zoomOut") return zoomTo(scaleNow() / 1.5);
     if (cmd === "openViewer") return closeViewer();
   }
-  const focusId = S.focus ?? [...S.selection][0];
+  const focusId = viewer.open ? viewer.ids[viewer.i] : S.focus ?? [...S.selection][0];
   switch (cmd) {
     case "addFolder": addFolder(); break;
     case "openViewer": openViewer(); break;
@@ -1915,6 +2008,7 @@ const BROWSER_SHORTCUTS: Record<string, string> = {
 };
 
 document.addEventListener("keydown", (e) => {
+  if (isIME(e)) return;
   if (viewer.open) return viewerKey(e);
   const t = e.target as HTMLElement;
   const typing = t.matches("input, textarea, [contenteditable]");
@@ -2021,9 +2115,15 @@ events.folders.on((folders) => {
 });
 
 events.images.on(({ folder, images }) => {
+  const old = new Map<string, Image>();
+  for (const id of editing.keys()) if (S.images.has(id)) old.set(id, S.images.get(id)!);
   for (const [id, img] of S.images) if (img.folder === folder) S.images.delete(id);
-  for (const img of images) S.images.set(img.id, img);
+  for (const img of images) {
+    const mine = old.get(img.id);
+    S.images.set(img.id, mine ? { ...img, rating: mine.rating, favorite: mine.favorite, tags: mine.tags } : img);
+  }
   refresh();
+  syncViewer();
 });
 
 events.folderRemoved.on((folder) => {
@@ -2031,6 +2131,7 @@ events.folderRemoved.on((folder) => {
   S.folders = S.folders.filter((f) => f.id !== folder);
   if (S.source.kind === "folder" && S.source.id === folder) S.source = { kind: "all" };
   refresh();
+  syncViewer();
 });
 
 events.imageUpdates.on((updates) => {

@@ -87,6 +87,15 @@ func main() {
 			StateKey:        "main",
 			URL:             "/",
 		})
+		if lib.notice != "" {
+			go func() {
+				_, _ = mygo.Dialog.Message(mygo.MessageOptions{
+					Type:    mygo.MessageWarning,
+					Message: "There was a problem with your library",
+					Detail:  lib.notice,
+				})
+			}()
+		}
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
