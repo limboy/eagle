@@ -3,7 +3,7 @@ import pkg from "./package.json" with { type: "json" };
 
 export default defineConfig({
   name: "Eagle",
-  identifier: "com.example.eagle",
+  identifier: "me.limboy.eagle",
   // The release workflow checks that a tag such as v0.2.0 matches it.
   version: pkg.version,
   // `mygo dev` runs devCommand and loads devUrl; `mygo build` runs

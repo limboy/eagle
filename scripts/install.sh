@@ -67,12 +67,18 @@ fi
 mkdir -p "$INSTALL_DIR"
 target="$INSTALL_DIR/$name.app"
 
-# Quit a running copy first, so the new one replaces it cleanly.
-if osascript -e "application id \"$identifier\" is running" 2>/dev/null | grep -q true; then
+is_running() {
+  osascript -e "application id \"$1\" is running" 2>/dev/null | grep -q true
+}
+
+# Quit a running copy first, so the new one replaces it cleanly. Versions up
+# to 0.2.0 had the identifier com.example.eagle.
+for id in "$identifier" com.example.eagle; do
+  is_running "$id" || continue
   echo "==> Quitting the running $name"
-  osascript -e "tell application id \"$identifier\" to quit" || true
+  osascript -e "tell application id \"$id\" to quit" || true
   i=0
-  while osascript -e "application id \"$identifier\" is running" 2>/dev/null | grep -q true; do
+  while is_running "$id"; do
     i=$((i + 1))
     if [ "$i" -gt 50 ]; then
       echo "$name didn't quit; quit it and run this again." >&2
@@ -80,7 +86,7 @@ if osascript -e "application id \"$identifier\" is running" 2>/dev/null | grep -
     fi
     sleep 0.2
   done
-fi
+done
 
 echo "==> Installing to $target"
 rm -rf "$target"
