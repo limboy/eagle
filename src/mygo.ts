@@ -26,10 +26,14 @@ export interface Folder {
   missing: boolean;
 }
 
-/** FolderImages is every image of a folder, sent when it is listed again. */
+/**
+ * FolderImages is what changed in a folder: the images that are new or
+ * changed, and the IDs of those gone.
+ */
 export interface FolderImages {
   folder: string;
   images: Image[];
+  gone: string[];
 }
 
 /** Image is an image file in one of the library's folders. */
@@ -50,6 +54,11 @@ export interface Image {
   size: number;
   /** Modified is the file's modification time, in Unix milliseconds. */
   modified: number;
+  /**
+   * Added is when the file was put in its folder, in Unix milliseconds, or
+   * Modified on disks that don't keep it.
+   */
+  added: number;
   palette: string[];
   weights: number[];
   /** Colors are the color families of the palette, for the color filter. */
@@ -128,6 +137,11 @@ export const Library = {
   addPaths: bind<[string[]], Folder[]>("Library.AddPaths", (paths: string[]) => [paths]),
   /** AddTag tags images. */
   addTag: bind<[string[], string], void>("Library.AddTag", (ids: string[], tag: string) => [ids, tag]),
+  /**
+   * Copy puts the files of images on the clipboard, to paste in Finder or in
+   * another app.
+   */
+  copy: bind<[string[]], void>("Library.Copy", (ids: string[]) => [ids]),
   /** OpenExternally opens an image in the app the system opens it with. */
   openExternally: bind<[string], void>("Library.OpenExternally", (id: string) => [id]),
   /** OpenFolder opens one of the library's folders in Finder. */
@@ -140,7 +154,7 @@ export const Library = {
   removeFolder: bind<[string], void>("Library.RemoveFolder", (id: string) => [id]),
   /** RemoveTag removes a tag from images. */
   removeTag: bind<[string[], string], void>("Library.RemoveTag", (ids: string[], tag: string) => [ids, tag]),
-  /** Rescan lists a folder again and indexes what changed. */
+  /** Rescan compares a folder with the disk again and takes in what changed. */
   rescan: bind<[string], void>("Library.Rescan", (id: string) => [id]),
   /**
    * Restore puts images Trash moved back where they were. It never replaces a
@@ -172,8 +186,8 @@ export const events = {
    */
   folders: event<Folder[]>("folders"),
   /**
-   * ImagesChanged is sent with every image of a folder each time it is
-   * listed: when it is added, and when files in it change.
+   * ImagesChanged is sent when a folder is first listed, with all its images,
+   * and when files in it change, with only those.
    */
   images: event<FolderImages>("images"),
   /** ImagesUpdated is sent in batches while a folder is indexed. */

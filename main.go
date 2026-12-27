@@ -34,6 +34,7 @@ func menu() *mygo.Menu {
 			{Label: "Open in Viewer", Accelerator: "CmdOrCtrl+Down", Click: command("openViewer")},
 			{Label: "Quick Look", Accelerator: "CmdOrCtrl+Y", Click: command("quickLook")},
 			{Label: "Show in Finder", Accelerator: "CmdOrCtrl+Shift+R", Click: command("reveal")},
+			{Label: "Copy Image", Click: command("copy")},
 			mygo.Separator(),
 			{Label: "Move to Trash", Accelerator: "CmdOrCtrl+Backspace", Click: command("trash")},
 			mygo.Separator(),

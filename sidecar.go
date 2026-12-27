@@ -35,10 +35,10 @@ func isSidecar(name string) bool {
 // sidecarFor returns the sidecar of the image at path, among the sidecar
 // files found next to it ("" if it has none). photo.jpg.json is gallery-dl's
 // name; photo.json, photo.jpg.txt and photo.txt are also looked for.
-func sidecarFor(path string, sidecars map[string]bool) string {
+func sidecarFor(path string, sidecars map[string]string) string {
 	stem := strings.TrimSuffix(path, filepath.Ext(path))
 	for _, p := range []string{path + ".json", stem + ".json", path + ".txt", stem + ".txt"} {
-		if sidecars[p] {
+		if _, ok := sidecars[p]; ok {
 			return p
 		}
 	}

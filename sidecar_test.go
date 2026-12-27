@@ -50,11 +50,11 @@ func TestSidecarFor(t *testing.T) {
 	img := filepath.Join(dir, "photo.jpg")
 	note := filepath.Join(dir, "photo.txt")
 	meta := filepath.Join(dir, "photo.jpg.json")
-	set := map[string]bool{note: true}
+	set := map[string]string{note: "1"}
 	if got := sidecarFor(img, set); got != note {
 		t.Errorf("sidecarFor = %q, want the note", got)
 	}
-	set[meta] = true
+	set[meta] = "2"
 	if got := sidecarFor(img, set); got != meta {
 		t.Errorf("sidecarFor = %q, want gallery-dl's file first", got)
 	}

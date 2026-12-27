@@ -57,9 +57,12 @@ type Image struct {
 	Height int   `json:"height"`
 	Size   int64 `json:"size"`
 	// Modified is the file's modification time, in Unix milliseconds.
-	Modified int64     `json:"modified"`
-	Palette  []string  `json:"palette"`
-	Weights  []float64 `json:"weights"`
+	Modified int64 `json:"modified"`
+	// Added is when the file was put in its folder, in Unix milliseconds, or
+	// Modified on disks that don't keep it.
+	Added   int64     `json:"added"`
+	Palette []string  `json:"palette"`
+	Weights []float64 `json:"weights"`
 	// Colors are the color families of the palette, for the color filter.
 	Colors   []string `json:"colors"`
 	Rating   int      `json:"rating"`
@@ -73,6 +76,8 @@ type Image struct {
 	// Version changes whenever the file does; image URLs carry it so the
 	// page never shows a stale thumbnail.
 	Version string `json:"version"`
+
+	sidecar string // the stamp of the sidecar Caption is from
 }
 
 // ImageUpdate is what indexing learned about an image after the folder was
@@ -86,10 +91,12 @@ type ImageUpdate struct {
 	Colors  []string  `json:"colors"`
 }
 
-// FolderImages is every image of a folder, sent when it is listed again.
+// FolderImages is what changed in a folder: the images that are new or
+// changed, and the IDs of those gone.
 type FolderImages struct {
-	Folder string  `json:"folder"`
-	Images []Image `json:"images"`
+	Folder string   `json:"folder"`
+	Images []Image  `json:"images"`
+	Gone   []string `json:"gone"`
 }
 
 // Snapshot is the whole library.
@@ -102,8 +109,8 @@ type Snapshot struct {
 // progress indexing.
 var FoldersChanged = mygo.NewEvent[[]Folder]("folders")
 
-// ImagesChanged is sent with every image of a folder each time it is
-// listed: when it is added, and when files in it change.
+// ImagesChanged is sent when a folder is first listed, with all its images,
+// and when files in it change, with only those.
 var ImagesChanged = mygo.NewEvent[FolderImages]("images")
 
 // ImagesUpdated is sent in batches while a folder is indexed.
@@ -142,13 +149,6 @@ type savedLibrary struct {
 	Meta    map[string]*meta `json:"meta"`
 }
 
-type folderState struct {
-	Folder
-	ids    []string
-	cancel context.CancelFunc
-	rescan *time.Timer
-}
-
 type trashedFile struct {
 	original string
 	trashed  string
@@ -185,8 +185,10 @@ type Library struct {
 	cacheTimer *time.Timer
 	// work limits how many images indexing converts at once, and onDemand
 	// how many thumbnails pages wait for, which go ahead of indexing.
+	// previews limits how many images are converted for the viewer.
 	work     chan struct{}
 	onDemand chan struct{}
+	previews chan struct{}
 
 	updMu   sync.Mutex
 	updates []ImageUpdate
@@ -203,6 +205,7 @@ func newLibrary() *Library {
 		pending:  map[string]chan struct{}{},
 		work:     make(chan struct{}, n),
 		onDemand: make(chan struct{}, 3),
+		previews: make(chan struct{}, 2),
 	}
 }
 
@@ -235,12 +238,12 @@ func (l *Library) start() {
 		l.meta = saved.Meta
 	}
 	for _, f := range saved.Folders {
-		l.folders = append(l.folders, &folderState{Folder: Folder{ID: f.ID, Name: filepath.Base(f.Path), Path: f.Path}})
+		l.folders = append(l.folders, newFolderState(f.ID, f.Path))
 	}
 	folders := append([]*folderState(nil), l.folders...)
 	l.mu.Unlock()
 	for _, f := range folders {
-		go l.scan(f.ID)
+		go l.follow(f)
 	}
 }
 
@@ -279,10 +282,8 @@ func (l *Library) Snapshot() Snapshot {
 	defer l.mu.Unlock()
 	s := Snapshot{Folders: l.foldersLocked(), Images: make([]Image, 0, len(l.images))}
 	for _, f := range l.folders {
-		for _, id := range f.ids {
-			if img := l.images[id]; img != nil {
-				s.Images = append(s.Images, *img)
-			}
+		for _, img := range f.images {
+			s.Images = append(s.Images, *img)
 		}
 	}
 	return s
@@ -351,10 +352,8 @@ func (l *Library) RemoveFolder(id string) error {
 		return errors.New("no such folder")
 	}
 	f := l.folders[idx]
-	if f.cancel != nil {
-		f.cancel()
-	}
-	for _, imgID := range f.ids {
+	f.cancel()
+	for imgID := range f.images {
 		delete(l.images, imgID)
 	}
 	l.folders = append(l.folders[:idx], l.folders[idx+1:]...)
@@ -366,9 +365,34 @@ func (l *Library) RemoveFolder(id string) error {
 	return nil
 }
 
-// Rescan lists a folder again and indexes what changed.
+// Rescan compares a folder with the disk again and takes in what changed.
 func (l *Library) Rescan(id string) {
-	go l.scan(id)
+	l.mu.Lock()
+	f := l.folder(id)
+	l.mu.Unlock()
+	if f != nil {
+		go l.sync(f, "")
+	}
+}
+
+// syncPaths takes in changes Eagle itself made to files, without waiting for
+// the watch to notice them. paths are by folder ID.
+func (l *Library) syncPaths(paths map[string][]string) {
+	for id, list := range paths {
+		l.mu.Lock()
+		f := l.folder(id)
+		l.mu.Unlock()
+		if f == nil {
+			continue
+		}
+		var rels []string
+		for _, p := range list {
+			if rel, err := filepath.Rel(f.Path, p); err == nil {
+				rels = append(rels, filepath.ToSlash(rel))
+			}
+		}
+		go l.sync(f, rels...)
+	}
 }
 
 // SetRating rates images from 0, unrated, to 5 stars.
@@ -451,6 +475,21 @@ func (l *Library) OpenLink(url string) error {
 	return mygo.Shell.OpenExternal(url)
 }
 
+// Copy puts the files of images on the clipboard, to paste in Finder or in
+// another app.
+func (l *Library) Copy(ids []string) error {
+	var paths []string
+	for _, id := range ids {
+		if p, err := l.pathOf(id); err == nil {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		return errors.New("no such image")
+	}
+	return mygo.Clipboard.WriteFiles(paths...)
+}
+
 // QuickLook shows an image in the Quick Look panel.
 func (l *Library) QuickLook(id string) error {
 	p, err := l.pathOf(id)
@@ -498,7 +537,7 @@ func (l *Library) Trash(ctx context.Context, ids []string) (Trashed, error) {
 // must stay undoable.
 func (l *Library) trash(ids []string, move func(string) (string, error)) Trashed {
 	var moved []string
-	touched := map[string]bool{}
+	touched := map[string][]string{}
 	var errs []error
 	for _, id := range ids {
 		l.mu.Lock()
@@ -516,11 +555,9 @@ func (l *Library) trash(ids []string, move func(string) (string, error)) Trashed
 		l.trashed[id] = trashedFile{original: img.Path, trashed: where, folder: img.Folder}
 		l.mu.Unlock()
 		moved = append(moved, id)
-		touched[img.Folder] = true
+		touched[img.Folder] = append(touched[img.Folder], img.Path)
 	}
-	for f := range touched {
-		go l.scan(f)
-	}
+	l.syncPaths(touched)
 	t := Trashed{Moved: moved}
 	if err := errors.Join(errs...); err != nil {
 		t.Problem = err.Error()
@@ -532,7 +569,7 @@ func (l *Library) trash(ids []string, move func(string) (string, error)) Trashed
 // file that has taken an image's place since: that image stays in the Trash.
 func (l *Library) Restore(ids []string) error {
 	var errs []error
-	touched := map[string]bool{}
+	touched := map[string][]string{}
 	for _, id := range ids {
 		l.mu.Lock()
 		t, ok := l.trashed[id]
@@ -554,11 +591,9 @@ func (l *Library) Restore(ids []string) error {
 		l.mu.Lock()
 		delete(l.trashed, id)
 		l.mu.Unlock()
-		touched[t.folder] = true
+		touched[t.folder] = append(touched[t.folder], t.original)
 	}
-	for f := range touched {
-		go l.scan(f)
-	}
+	l.syncPaths(touched)
 	return errors.Join(errs...)
 }
 
@@ -589,15 +624,15 @@ func (l *Library) addFolder(path string) (Folder, error) {
 	for _, id := range absorbed {
 		_ = l.RemoveFolder(id)
 	}
-	f := &folderState{Folder: Folder{ID: folderID(path), Name: filepath.Base(path), Path: path, Indexing: &Progress{}}}
+	f := newFolderState(folderID(path), path)
 	l.mu.Lock()
 	l.folders = append(l.folders, f)
 	l.saveLocked()
 	folders := l.foldersLocked()
 	l.mu.Unlock()
 	_ = FoldersChanged.Broadcast(folders)
-	go l.scan(f.ID)
-	return f.Folder, nil
+	go l.follow(f)
+	return folders[len(folders)-1], nil
 }
 
 func (l *Library) folder(id string) *folderState {
@@ -626,272 +661,6 @@ func (l *Library) broadcastFolders() {
 	folders := l.foldersLocked()
 	l.mu.Unlock()
 	_ = FoldersChanged.Broadcast(folders)
-}
-
-var skipDirExt = map[string]bool{".app": true, ".photoslibrary": true, ".photolibrary": true, ".aplibrary": true, ".lrdata": true, ".bundle": true}
-
-type found struct {
-	path, rel string
-	size      int64
-	mod       time.Time
-	kind      Kind
-}
-
-// scan lists a folder's images, sends them to pages, then indexes those
-// without a thumbnail or palette and watches the folder for changes.
-func (l *Library) scan(id string) {
-	l.mu.Lock()
-	f := l.folder(id)
-	if f == nil {
-		l.mu.Unlock()
-		return
-	}
-	if f.cancel != nil {
-		f.cancel()
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	f.cancel = cancel
-	root := f.Path
-	l.mu.Unlock()
-
-	var files []found
-	sidecars := map[string]bool{}
-	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			if p == root {
-				return err
-			}
-			return nil
-		}
-		name := d.Name()
-		if p != root && strings.HasPrefix(name, ".") {
-			if d.IsDir() {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.IsDir() {
-			if skipDirExt[strings.ToLower(filepath.Ext(name))] {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		kind, ok := kindByExt[strings.ToLower(filepath.Ext(name))]
-		if !ok {
-			if isSidecar(name) && d.Type().IsRegular() {
-				sidecars[p] = true
-			}
-			return nil
-		}
-		info, err := d.Info()
-		if err != nil || !info.Mode().IsRegular() {
-			return nil
-		}
-		rel, _ := filepath.Rel(root, p)
-		files = append(files, found{path: p, rel: filepath.ToSlash(rel), size: info.Size(), mod: info.ModTime(), kind: kind})
-		return ctx.Err()
-	})
-	if ctx.Err() != nil {
-		return
-	}
-
-	images := make([]*Image, len(files))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
-	for i, fl := range files {
-		dir := filepath.ToSlash(filepath.Dir(fl.rel))
-		if dir == "." {
-			dir = ""
-		}
-		img := &Image{
-			ID:       shortHash(fl.path),
-			Folder:   id,
-			Dir:      dir,
-			Name:     filepath.Base(fl.path),
-			Path:     fl.path,
-			Kind:     fl.kind,
-			Size:     fl.size,
-			Modified: fl.mod.UnixMilli(),
-			Version:  shortHash(fmt.Sprintf("%s|%d|%d", fl.path, fl.size, fl.mod.UnixNano())),
-			Palette:  []string{},
-			Weights:  []float64{},
-			Colors:   []string{},
-			Tags:     []string{},
-		}
-		images[i] = img
-		if sc := sidecarFor(fl.path, sidecars); sc != "" {
-			s := readSidecar(sc)
-			img.Caption, img.Author, img.Link = s.Caption, s.Author, s.Link
-		}
-		l.mu.Lock()
-		c := l.cache[img.Version]
-		l.mu.Unlock()
-		if c != nil {
-			l.applyCache(img, c)
-			continue
-		}
-		if !goDecodable[fl.kind] {
-			continue // ImageIO reads its size while indexing
-		}
-		wg.Add(1)
-		sem <- struct{}{}
-		go func() {
-			defer wg.Done()
-			defer func() { <-sem }()
-			if w, h, err := readDimensions(img.Path, img.Kind); err == nil {
-				img.Width, img.Height = w, h
-			}
-		}()
-	}
-	wg.Wait()
-	if ctx.Err() != nil {
-		return
-	}
-
-	var todo []*Image
-	l.mu.Lock()
-	f = l.folder(id)
-	if f == nil {
-		l.mu.Unlock()
-		return
-	}
-	for _, old := range f.ids {
-		delete(l.images, old)
-	}
-	f.ids = f.ids[:0]
-	for _, img := range images {
-		// Read only now, so a rating given while the folder was being listed
-		// isn't lost.
-		if m := l.meta[img.ID]; m != nil {
-			img.Rating, img.Favorite = m.Rating, m.Favorite
-			img.Tags = append([]string{}, m.Tags...)
-		}
-		l.images[img.ID] = img
-		f.ids = append(f.ids, img.ID)
-		c := l.cache[img.Version]
-		if c == nil || c.V < cacheVersion || img.Width == 0 || len(img.Palette) == 0 || !fileExists(l.thumbPath(img)) {
-			todo = append(todo, img)
-		}
-	}
-	f.Count = len(images)
-	f.Missing = err != nil
-	if len(todo) > 0 {
-		f.Indexing = &Progress{Total: len(todo)}
-	} else {
-		f.Indexing = nil
-	}
-	folders := l.foldersLocked()
-	l.mu.Unlock()
-	l.sendImages(ctx, id, images)
-	_ = FoldersChanged.Broadcast(folders)
-
-	go l.watch(ctx, id, root)
-	if len(todo) > 0 {
-		l.index(ctx, id, todo)
-	}
-}
-
-// sendImages sends pages every image of a folder. Encoding a large folder
-// takes a while; when the user rates or tags something meanwhile, the list is
-// already old when it arrives, so it is sent again.
-func (l *Library) sendImages(ctx context.Context, id string, images []*Image) {
-	list := make([]Image, len(images))
-	for ctx.Err() == nil {
-		l.mu.Lock()
-		edits := l.edits
-		for i, img := range images {
-			list[i] = *img
-		}
-		l.mu.Unlock()
-		_ = ImagesChanged.Broadcast(FolderImages{Folder: id, Images: list})
-		l.mu.Lock()
-		done := l.edits == edits
-		l.mu.Unlock()
-		if done {
-			return
-		}
-	}
-}
-
-// index makes thumbnails and palettes of images, a few at a time.
-func (l *Library) index(ctx context.Context, folder string, todo []*Image) {
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	done := 0
-	last := time.Now()
-	for _, img := range todo {
-		select {
-		case <-ctx.Done():
-			wg.Wait()
-			return
-		case l.work <- struct{}{}:
-		}
-		wg.Add(1)
-		go func(img *Image) {
-			defer wg.Done()
-			defer func() { <-l.work }()
-			l.indexOne(img)
-			mu.Lock()
-			done++
-			n := done
-			report := time.Since(last) > 200*time.Millisecond || n == len(todo)
-			if report {
-				last = time.Now()
-			}
-			mu.Unlock()
-			if report {
-				l.mu.Lock()
-				if f := l.folder(folder); f != nil && f.Indexing != nil {
-					f.Indexing.Done = n
-				}
-				l.mu.Unlock()
-				l.broadcastFolders()
-			}
-		}(img)
-	}
-	wg.Wait()
-	if ctx.Err() != nil {
-		return
-	}
-	l.mu.Lock()
-	if f := l.folder(folder); f != nil {
-		f.Indexing = nil
-	}
-	l.mu.Unlock()
-	l.flushUpdates()
-	l.broadcastFolders()
-	l.saveCache()
-}
-
-func (l *Library) indexOne(img *Image) {
-	thumb, err := l.ensureThumb(img)
-	if err != nil {
-		return
-	}
-	l.mu.Lock()
-	w, h := img.Width, img.Height
-	old := l.cache[img.Version]
-	l.mu.Unlock()
-	if dw, dh, err := displayedDimensions(img.Path, img.Kind, thumb); err == nil {
-		w, h = dw, dh
-	}
-	c := &cached{V: cacheVersion, W: w, H: h}
-	if old != nil && len(old.Palette) > 0 {
-		c.Palette, c.Weights = old.Palette, old.Weights
-	} else if f, err := os.Open(thumb); err == nil {
-		palette, _ := extractPalette(f)
-		f.Close()
-		for _, s := range palette {
-			c.Palette = append(c.Palette, s.Hex)
-			c.Weights = append(c.Weights, s.Weight)
-		}
-	}
-	l.mu.Lock()
-	l.cache[img.Version] = c
-	l.applyCache(img, c)
-	u := ImageUpdate{ID: img.ID, Width: img.Width, Height: img.Height, Palette: img.Palette, Weights: img.Weights, Colors: img.Colors}
-	l.mu.Unlock()
-	l.queueUpdate(u)
 }
 
 func (l *Library) applyCache(img *Image, c *cached) {
@@ -933,39 +702,6 @@ func (l *Library) flushUpdates() {
 	if len(batch) > 0 {
 		_ = ImagesUpdated.Broadcast(batch)
 	}
-}
-
-// watch lists the folder again when files in it change.
-func (l *Library) watch(ctx context.Context, id, root string) {
-	w, err := mygo.WatchFiles(ctx, root, mygo.FileWatchOptions{
-		Recursive: true,
-		Debounce:  400 * time.Millisecond,
-		Ignore: func(p string, isDir bool) bool {
-			base := p
-			if i := strings.LastIndexByte(p, '/'); i >= 0 {
-				base = p[i+1:]
-			}
-			if strings.HasPrefix(base, ".") {
-				return true
-			}
-			if isDir {
-				return skipDirExt[strings.ToLower(filepath.Ext(base))]
-			}
-			_, ok := kindByExt[strings.ToLower(filepath.Ext(base))]
-			return !ok && !isSidecar(base)
-		},
-	})
-	if err != nil {
-		log.Printf("eagle: not watching %s: %v", root, err)
-		return
-	}
-	defer w.Close()
-	events, err := w.Next(ctx)
-	if err != nil || len(events) == 0 {
-		return
-	}
-	// The next scan starts a new watch, so this one ends here.
-	go l.scan(id)
 }
 
 // ---- metadata ----
@@ -1120,6 +856,20 @@ func (l *Library) ensure(dst string, img *Image, size int) (string, error) {
 	return dst, nil
 }
 
+// acquire takes a place in sem, or returns false when ctx ends first.
+func acquire(ctx context.Context, sem chan struct{}) bool {
+	select {
+	case <-ctx.Done():
+		return false
+	case sem <- struct{}{}:
+	}
+	if ctx.Err() != nil {
+		<-sem
+		return false
+	}
+	return true
+}
+
 // mediaHandler serves the eagle: scheme: eagle://localhost/thumb/<id> is an
 // image's thumbnail and eagle://localhost/full/<id> the image itself, or a
 // large JPEG preview of formats pages can't show. It is its own type, as
@@ -1146,14 +896,24 @@ func (h mediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "thumb":
 		// A few at a time, so scrolling a large folder doesn't start
 		// hundreds of conversions.
-		l.onDemand <- struct{}{}
-		file, err = l.ensureThumb(&cp)
-		<-l.onDemand
+		if file = l.thumbPath(&cp); !fileExists(file) {
+			if !acquire(r.Context(), l.onDemand) {
+				return
+			}
+			file, err = l.ensureThumb(&cp)
+			<-l.onDemand
+		}
 	case "full":
 		if webSafe[cp.Kind] {
 			file = cp.Path
-		} else {
-			file, err = l.ensure(l.previewPath(&cp), &cp, previewSize)
+		} else if file = l.previewPath(&cp); !fileExists(file) {
+			// Pages drop the requests of images the user has flipped past;
+			// those still waiting aren't converted.
+			if !acquire(r.Context(), l.previews) {
+				return
+			}
+			file, err = l.ensure(file, &cp, previewSize)
+			<-l.previews
 		}
 	default:
 		http.NotFound(w, r)

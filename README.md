@@ -12,13 +12,13 @@
 
 Eagle indexes folders where they are. Nothing is imported, copied or moved, and new files show up as soon as they land in a folder you've added.
 
-- **Library.** Browse in a justified layout that keeps each image's shape, or in an even grid. Images are grouped by date, and the thumbnail size is adjustable. Large libraries stay smooth because only what's on screen is drawn.
-- **Sidebar.** All Images, Recent (modified in the last 30 days), Favorites and Untagged; each folder you've added, with its subfolders; and your tags.
+- **Library.** Browse in a justified layout that keeps each image's shape, or in an even grid. Images are grouped by the date they were added, newest first (or sorted by date modified, name, size or dimensions), and the thumbnail size is adjustable. Large libraries stay smooth because only what's on screen is drawn.
+- **Sidebar.** All Images, Recent (added in the last 30 days), Favorites and Untagged; each folder you've added, with its subfolders; and your tags.
 - **Filters.** Filter by colour, file type, shape (landscape, portrait, square, panorama), resolution, rating and date. Search matches file names, captions, authors, tags and folder names as you type. Every image gets a five-colour palette when it's indexed, which is what colour filtering uses.
 - **Inspector.** For one image: its caption, palette, rating, favourite, tags and file details. For several: their shared palette, and rating and tagging for all of them at once. With nothing selected: a summary of what's in view.
 - **Viewer.** Full-window viewing with fit and 1:1 zoom, pinch to zoom, drag to pan, a filmstrip and an info panel.
 - **Captions.** A text file saved next to an image becomes its caption. See [Captions from sidecar files](#captions-from-sidecar-files).
-- **File handling.** Quick Look, Show in Finder, Open with the default app, and Move to Trash with Undo.
+- **File handling.** Copy images to paste them in Finder or another app, Quick Look, Show in Finder, Open with the default app, and Move to Trash with Undo.
 
 Supported formats are JPEG, PNG, GIF, WebP, HEIC, TIFF, BMP, AVIF, JPEG XL and camera RAW (ARW, CR2, CR3, NEF, RAF, DNG, ORF, RW2, PEF, SRW). Formats a web view can't show are converted to JPEG previews with macOS's `sips`.
 
@@ -44,7 +44,7 @@ gallery-dl --write-metadata --cookies-from-browser safari -d ~/Pictures/X "https
 
 Replace the address with the post's, and `~/Pictures/X` with a folder you've added to Eagle (gallery-dl saves into subfolders of it, which Eagle sees too). Use `chrome` or `firefox` in place of `safari` for those browsers.
 
-The images appear with their captions as soon as they're downloaded. Sidecars are only read, never changed; edit or delete one and Eagle picks up the change. Files larger than 1 MB are ignored, and captions longer than 5,000 characters are cut.
+The images appear with their captions as soon as they're downloaded, at the top: gallery-dl gives files the date of their post, but Eagle goes by when they were added. Sidecars are only read, never changed; edit or delete one and Eagle picks up the change. Files larger than 1 MB are ignored, and captions longer than 5,000 characters are cut.
 
 ## Keyboard
 
@@ -57,6 +57,7 @@ The images appear with their captions as soon as they're downloaded. Sidecars ar
 | Space or Return | Open in the viewer |
 | 1–5 / 0 | Rate / clear the rating |
 | F | Favourite |
+| ⌘C | Copy the selected images |
 | ⌘Y | Quick Look |
 | ⇧⌘R | Show in Finder |
 | ⌘⌫ | Move to Trash |
@@ -65,7 +66,7 @@ The images appear with their captions as soon as they're downloaded. Sidecars ar
 | ⇧⌘F | Show or hide the filter bar |
 | ⌘I | Show or hide the inspector |
 
-In the viewer: ← → move between images, + − zoom, 0 fits the image to the window, 1 shows it at actual size, I toggles the info panel, ⌘⌫ moves the image on show to the Trash, and Esc or Space closes it.
+In the viewer: ← → move between images, + − zoom, 0 fits the image to the window, 1 shows it at actual size, I toggles the info panel, ⌘C copies the image on show, ⌘⌫ moves it to the Trash, and Esc or Space closes it.
 
 ⌘-click or ⇧-click a colour swatch to filter by several colours at once.
 
@@ -127,7 +128,9 @@ The [Release workflow](.github/workflows/release.yml) then builds a universal ap
 | Path | What |
 | --- | --- |
 | `main.go` | Window, menus and app startup |
-| `library.go` | Folders, scanning and watching, indexing, ratings and tags, trash, and the `eagle://` scheme that serves thumbnails and previews |
+| `folder.go` | Listing and watching folders, taking in what changed, and indexing |
+| `added_darwin.go` | When a file was added to its folder, as Finder tells it |
+| `library.go` | The library and what pages can call: folders, ratings and tags, clipboard, trash, and the `eagle://` scheme that serves thumbnails and previews |
 | `imaging.go` | Dimensions and orientation, thumbnails and previews, palettes and colour families |
 | `sidecar.go` | Finding and reading sidecar files: captions, authors and links |
 | `src/main.ts` | The whole interface: sidebar, grid, filters, inspector and viewer |

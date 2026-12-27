@@ -10,13 +10,43 @@ import (
 )
 
 // testLibrary is a library of one folder, root, that isn't listed yet.
-func testLibrary(t *testing.T) (l *Library, root, id string) {
+func testLibrary(t *testing.T) (l *Library, root string, f *folderState) {
 	t.Helper()
-	l = newLibrary()
-	l.cacheDir, root = t.TempDir(), t.TempDir()
-	id = folderID(root)
-	l.folders = []*folderState{{Folder: Folder{ID: id, Name: "test", Path: root}}}
-	return l, root, id
+	root = t.TempDir()
+	l, f = libraryOf(t, root)
+	return l, root, f
+}
+
+func libraryOf(t *testing.T, root string) (*Library, *folderState) {
+	t.Helper()
+	l := newLibrary()
+	l.cacheDir = t.TempDir()
+	f := newFolderState(folderID(root), root)
+	l.folders = []*folderState{f}
+	t.Cleanup(func() {
+		f.cancel()
+		// Wait for the images being indexed, which write to the cache.
+		for range cap(l.work) {
+			l.work <- struct{}{}
+		}
+	})
+	return l, f
+}
+
+// until waits for ok, which is called with the library locked.
+func until(t *testing.T, l *Library, what string, ok func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		l.mu.Lock()
+		done := ok()
+		l.mu.Unlock()
+		if done {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("waited too long for: %s", what)
+		}
+	}
 }
 
 func write(t *testing.T, path, text string) {
@@ -146,57 +176,52 @@ func TestSaveKeepsBackup(t *testing.T) {
 	}
 }
 
-// A rating given while the folder is being listed again must not disappear.
-func TestRatingDuringScan(t *testing.T) {
-	_, root, id := testLibrary(t)
+// A rating given while the folder is being listed must not disappear.
+func TestRatingDuringSync(t *testing.T) {
+	root := t.TempDir()
 	j := string(testJPEG(t, 4, 4))
 	for i := range 1500 {
 		write(t, filepath.Join(root, fmt.Sprintf("%04d.jpg", i)), j)
 	}
 	path := filepath.Join(root, "0000.jpg")
-	img := shortHash(path)
+	id := shortHash(path)
 	for ms := 1; ms < 30; ms += 2 {
-		l, _, _ := testLibrary(t)
-		l.folders = []*folderState{{Folder: Folder{ID: id, Path: root}, ids: []string{img}}}
-		l.images[img] = &Image{ID: img, Folder: id, Path: path}
+		l, f := libraryOf(t, root)
+		// Known in an older version, so it is read again.
+		img := &Image{ID: id, Folder: f.ID, Path: path}
+		l.images[id], f.images[id] = img, img
 		done := make(chan struct{})
-		go func() { l.scan(id); close(done) }()
+		go func() { l.sync(f, ""); close(done) }()
 		time.Sleep(time.Duration(ms) * time.Millisecond)
-		l.SetRating([]string{img}, 5)
-		for listed := false; !listed; time.Sleep(time.Millisecond) {
-			l.mu.Lock()
-			if f := l.folder(id); f.Count > 0 {
-				listed = true
-				f.cancel()
-				if got := l.images[img].Rating; got != 5 {
-					t.Errorf("rated %d ms into the scan: shown as %d", ms, got)
-				}
-			}
-			l.mu.Unlock()
-		}
+		l.SetRating([]string{id}, 5)
 		<-done
+		f.cancel()
+		l.mu.Lock()
+		if got := l.images[id].Rating; got != 5 || l.images[id] == img {
+			t.Errorf("rated %d ms into the listing: shown as %d", ms, got)
+		}
+		l.mu.Unlock()
 	}
 }
 
 // Sizes indexed before orientation was read right are read again, without
 // finding the palette anew.
 func TestOldIndexSizesAreReadAgain(t *testing.T) {
-	l, root, id := testLibrary(t)
+	l, root, f := testLibrary(t)
 	path := filepath.Join(root, "a.jpg")
 	write(t, path, string(turnedJPEG(t, 5000)))
 	st, err := os.Stat(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	v := shortHash(fmt.Sprintf("%s|%d|%d", path, st.Size(), st.ModTime().UnixNano()))
+	v := stamp(path, st)
 	l.cache[v] = &cached{W: 400, H: 300, Palette: []string{"#123456"}, Weights: []float64{1}}
-	l.scan(id)
-	defer l.folder(id).cancel()
+	l.sync(f, "")
+	until(t, l, "the size to be read again", func() bool { return l.cache[v].V == cacheVersion })
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	img := l.images[shortHash(path)]
 	if img.Width != 300 || img.Height != 400 || len(img.Palette) != 1 || img.Palette[0] != "#123456" {
 		t.Errorf("got %d×%d %v", img.Width, img.Height, img.Palette)
-	}
-	if l.cache[v].V != cacheVersion {
-		t.Error("the entry is still marked old")
 	}
 }

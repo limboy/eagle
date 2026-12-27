@@ -69,7 +69,7 @@ function hash(s: string): number {
 
 type Shape = "landscape" | "portrait" | "square" | "panorama";
 type DateRange = "any" | "today" | "week" | "month" | "year";
-type SortKey = "modified" | "name" | "size" | "dimensions";
+type SortKey = "added" | "modified" | "name" | "size" | "dimensions";
 type Layout = "justified" | "grid";
 type Source =
   | { kind: "all" | "recent" | "favorites" | "untagged" }
@@ -133,6 +133,7 @@ const DATES: { id: DateRange; label: string }[] = [
   { id: "year", label: "This year" },
 ];
 const SORTS: { id: SortKey; label: string }[] = [
+  { id: "added", label: "Date Added" },
   { id: "modified", label: "Date Modified" },
   { id: "name", label: "Name" },
   { id: "size", label: "File Size" },
@@ -164,7 +165,7 @@ const emptyFilters = (): Filters => ({
 interface Prefs { layout: Layout; zoom: number; inspector: boolean; filterbar: boolean; sortKey: SortKey; sortDir: 1 | -1 }
 const PREFS_KEY = "eagle.prefs.v1";
 function loadPrefs(): Prefs {
-  const base: Prefs = { layout: "justified", zoom: 220, inspector: true, filterbar: true, sortKey: "modified", sortDir: -1 };
+  const base: Prefs = { layout: "justified", zoom: 220, inspector: true, filterbar: true, sortKey: "added", sortDir: -1 };
   try {
     return { ...base, ...JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") };
   } catch {
@@ -196,12 +197,16 @@ function savePrefs() {
 
 // ---------------------------------------------------------------- the list
 
+/** The date images are grouped and filtered by: when they were added, unless
+ * they are sorted by when they were modified. */
+const dateOf = (img: Image) => (S.sortKey === "modified" ? img.modified : img.added);
+
 function inSource(img: Image, src: Source = S.source): boolean {
   switch (src.kind) {
     case "all":
       return true;
     case "recent":
-      return img.modified >= Date.now() - RECENT_DAYS * DAY;
+      return img.added >= Date.now() - RECENT_DAYS * DAY;
     case "favorites":
       return img.favorite;
     case "untagged":
@@ -242,7 +247,7 @@ function matches(img: Image, except?: keyof Filters): boolean {
       f.date === "week" ? now - 7 * DAY :
       f.date === "month" ? now - 30 * DAY :
       new Date(new Date().getFullYear(), 0, 1).getTime();
-    if (img.modified < since) return false;
+    if (dateOf(img) < since) return false;
   }
   return true;
 }
@@ -256,12 +261,13 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: "bas
 function compare(a: Image, b: Image): number {
   let d = 0;
   switch (S.sortKey) {
+    case "added": d = a.added - b.added; break;
     case "modified": d = a.modified - b.modified; break;
     case "name": d = collator.compare(a.name, b.name); break;
     case "size": d = a.size - b.size; break;
     case "dimensions": d = a.width * a.height - b.width * b.height; break;
   }
-  return d * S.sortDir || collator.compare(a.name, b.name);
+  return d * S.sortDir || collator.compare(a.name, b.name) || (a.id < b.id ? -1 : 1);
 }
 
 let listCache: Image[] | null = null;
@@ -367,7 +373,7 @@ function renderSidebar() {
   const recentSince = Date.now() - RECENT_DAYS * DAY;
   const n = {
     all: imgs.length,
-    recent: imgs.filter((i) => i.modified >= recentSince).length,
+    recent: imgs.filter((i) => i.added >= recentSince).length,
     favorites: imgs.filter((i) => i.favorite).length,
     untagged: imgs.filter((i) => i.tags.length === 0).length,
   };
@@ -751,7 +757,7 @@ function openFilterPopover(anchor: HTMLElement, which: string) {
         return `<div class="pop-title">Rating</div>${rows.join("")}${foot()}`;
       }
       default: {
-        return `<div class="pop-title">Modified</div>${DATES.map((d) => popItem("date", d.id, f().date === d.id, d.label)).join("")}${foot()}`;
+        return `<div class="pop-title">${S.sortKey === "modified" ? "Modified" : "Added"}</div>${DATES.map((d) => popItem("date", d.id, f().date === d.id, d.label)).join("")}${foot()}`;
       }
     }
   };
@@ -783,8 +789,8 @@ function openSortMenu(anchor: HTMLElement) {
   showPopover(anchor, () =>
     `<div class="pop-title">Sort by</div>${SORTS.map((s) => popItem("key", s.id, S.sortKey === s.id, s.label)).join("")}
      <div class="pop-sep"></div>
-     ${popItem("dir", "-1", S.sortDir === -1, S.sortKey === "name" ? "Z to A" : S.sortKey === "modified" ? "Newest first" : "Largest first")}
-     ${popItem("dir", "1", S.sortDir === 1, S.sortKey === "name" ? "A to Z" : S.sortKey === "modified" ? "Oldest first" : "Smallest first")}`,
+     ${popItem("dir", "-1", S.sortDir === -1, S.sortKey === "name" ? "Z to A" : S.sortKey === "modified" || S.sortKey === "added" ? "Newest first" : "Largest first")}
+     ${popItem("dir", "1", S.sortDir === 1, S.sortKey === "name" ? "A to Z" : S.sortKey === "modified" || S.sortKey === "added" ? "Oldest first" : "Smallest first")}`,
     (el) => {
       if (el.dataset.act === "key") {
         const key = el.dataset.v as SortKey;
@@ -827,7 +833,7 @@ let layoutWidth = 0;
 const SCROLLBAR = 11; // .content::-webkit-scrollbar
 const viewWidth = () => content.offsetWidth - SCROLLBAR;
 const where = new Map<string, { block: number; x: number; w: number; top: number; h: number }>();
-const mountedBlocks = new Map<number, HTMLElement>();
+const heads = new Map<string, HTMLElement>(); // mounted group headings by label
 const tiles = new Map<string, HTMLElement>(); // mounted tiles by image ID
 
 const GAP = 6;
@@ -867,9 +873,9 @@ function computeLayout() {
   where.clear();
   const items = list();
   const groups: { label: string; items: Image[] }[] = [];
-  if (S.sortKey === "modified") {
+  if (S.sortKey === "modified" || S.sortKey === "added") {
     for (const img of items) {
-      const label = groupLabel(img.modified);
+      const label = groupLabel(dateOf(img));
       const last = groups[groups.length - 1];
       if (last && last.label === label) last.items.push(img);
       else groups.push({ label, items: [img] });
@@ -907,7 +913,7 @@ function computeLayout() {
   canvas.style.height = `${y + 24}px`;
 }
 
-function tileFor(p: Placed): HTMLElement {
+function tileFor(p: Placed, top: number): HTMLElement {
   const img = p.img;
   const grid = S.layout === "grid";
   let el = tiles.get(img.id);
@@ -921,6 +927,7 @@ function tileFor(p: Placed): HTMLElement {
       ? `<div class="frame"><img alt="" decoding="async" src="${thumbURL(img)}"><span class="deco"></span></div><div class="caption"></div>`
       : `<img alt="" decoding="async" src="${thumbURL(img)}"><span class="deco"></span>`;
   }
+  el.style.top = `${top}px`;
   el.style.left = `${p.x}px`;
   el.style.width = `${p.w}px`;
   el.style.height = `${p.h}px`;
@@ -947,24 +954,6 @@ function decorate(el: HTMLElement, img: Image) {
   }
 }
 
-function buildBlock(b: Block): HTMLElement {
-  const el = document.createElement("div");
-  el.style.top = `${b.top}px`;
-  el.style.height = `${b.height}px`;
-  if (b.head) {
-    el.className = "group-head";
-    el.innerHTML = `<h2>${esc(b.head.label)}</h2><span>${plural(b.head.count, "image")}</span>`;
-  } else {
-    el.className = "row";
-    for (const p of b.items!) {
-      const t = tileFor(p);
-      tiles.set(p.img.id, t);
-      el.append(t);
-    }
-  }
-  return el;
-}
-
 function firstVisible(top: number): number {
   let lo = 0;
   let hi = blocks.length;
@@ -977,23 +966,49 @@ function firstVisible(top: number): number {
   return lo;
 }
 
-function mountVisible() {
+/** Puts what is near the view on the page and takes the rest off. After a new
+ * layout, what is there already is moved, never taken off and put back: that
+ * would restart its animations and drop the pointer's hover, which blinks when
+ * images arrive several times a second. */
+function mountVisible(moved = false) {
   const top = content.scrollTop - 900;
   const bottom = content.scrollTop + content.clientHeight + 900;
-  const keep = new Set<number>();
+  const keep = new Set<HTMLElement>();
   for (let i = firstVisible(top); i < blocks.length && blocks[i]!.top <= bottom; i++) {
-    keep.add(i);
-    if (!mountedBlocks.has(i)) {
-      const el = buildBlock(blocks[i]!);
-      canvas.append(el);
-      mountedBlocks.set(i, el);
+    const b = blocks[i]!;
+    if (b.head) {
+      let el = heads.get(b.head.label);
+      if (!el || moved) {
+        if (!el) {
+          el = document.createElement("div");
+          el.className = "group-head";
+          heads.set(b.head.label, el);
+          canvas.append(el);
+        }
+        el.style.top = `${b.top}px`;
+        el.style.height = `${b.height}px`;
+        el.innerHTML = `<h2>${esc(b.head.label)}</h2><span>${plural(b.head.count, "image")}</span>`;
+      }
+      keep.add(el);
+    }
+    for (const p of b.items ?? []) {
+      const old = tiles.get(p.img.id);
+      const el = !old || moved ? tileFor(p, b.top) : old;
+      if (el !== old) {
+        old?.remove();
+        tiles.set(p.img.id, el);
+        markSelected(p.img.id, el);
+        canvas.append(el);
+      }
+      keep.add(el);
     }
   }
-  for (const [i, el] of mountedBlocks) {
-    if (keep.has(i)) continue;
-    el.remove();
-    mountedBlocks.delete(i);
-    for (const p of blocks[i]?.items ?? []) tiles.delete(p.img.id);
+  for (const mounted of [heads, tiles]) {
+    for (const [key, el] of mounted) {
+      if (keep.has(el)) continue;
+      el.remove();
+      mounted.delete(key);
+    }
   }
 }
 
@@ -1018,16 +1033,10 @@ function renderGrid() {
     }
     computeLayout();
     layoutDirty = false;
-    // Tiles of the old layout are reused by the new one, so pictures
-    // already loaded don't fade in again.
-    for (const el of mountedBlocks.values()) el.remove();
-    mountedBlocks.clear();
-    const keepTiles = new Map(tiles);
-    tiles.clear();
-    for (const [id, el] of keepTiles) tiles.set(id, el);
+    clearTimeout(sizesTimer);
+    sizesTimer = 0;
     if (anchorId && where.has(anchorId)) content.scrollTop = where.get(anchorId)!.top - offset;
-    mountVisible();
-    for (const id of keepTiles.keys()) if (!where.has(id)) tiles.delete(id);
+    mountVisible(true);
   } else {
     mountVisible();
     for (const [id, el] of tiles) {
@@ -1038,8 +1047,24 @@ function renderGrid() {
   renderEmpty();
 }
 
+/** Lays out again for images off screen whose sizes became known. It can wait,
+ * and does while the pointer is on an image, which would move away under it. */
+let sizesTimer = 0;
+function layoutForSizes() {
+  sizesTimer = window.setTimeout(() => {
+    if (canvas.querySelector(".tile:hover")) return layoutForSizes();
+    sizesTimer = 0;
+    layoutDirty = true;
+    schedule("grid");
+  }, 1000);
+}
+
 content.addEventListener("scroll", () => {
-  if (!frame) requestAnimationFrame(mountVisible);
+  if (sizesTimer) {
+    // They may be coming into view.
+    layoutDirty = true;
+    schedule("grid");
+  } else if (!frame) requestAnimationFrame(() => mountVisible());
 }, { passive: true });
 new ResizeObserver(() => {
   if (viewWidth() !== layoutWidth) schedule("grid");
@@ -1087,12 +1112,13 @@ function renderEmpty() {
       html = `<h3>No images match</h3><p>Try another colour or type, or clear the filters.</p><button type="button" class="btn" data-act="clear-all">Clear Filters</button>`;
     } else if (folder?.missing) {
       html = `<h3>Folder not found</h3><p>${esc(folder.path)} can't be read. If it is on a disk that isn't connected, connect it and look again.</p><div class="actions" style="display:flex;gap:8px"><button type="button" class="btn" data-act="rescan" data-v="${folder.id}">Look Again</button><button type="button" class="btn danger" data-act="remove-folder" data-v="${folder.id}">Remove from Library</button></div>`;
-    } else if (folder && (folder.indexing || folder.count > 0)) {
-      html = `<h3>Looking for images…</h3><p>${esc(folder.path)}</p>`;
+    } else if (folder ? folder.indexing || folder.count > 0 : S.folders.some((f) => f.indexing?.total === 0)) {
+      // A folder not listed yet has nothing to index so far.
+      html = `<h3>Looking for images…</h3>${folder ? `<p>${esc(folder.path)}</p>` : ""}`;
     } else {
       const copy: Record<string, [string, string]> = {
         all: ["No images yet", "The folders you added have no images in them yet."],
-        recent: ["Nothing recent", `No image was modified in the past ${RECENT_DAYS} days.`],
+        recent: ["Nothing recent", `No image was added in the past ${RECENT_DAYS} days.`],
         favorites: ["No favorites yet", "Mark images with the heart in the inspector, or press F."],
         untagged: ["Everything is tagged", "Every image has at least one tag."],
         tag: ["No images with this tag", ""],
@@ -1121,10 +1147,12 @@ $("#empty").addEventListener("click", (e) => {
 // ---------------------------------------------------------------- selection
 
 function renderSelection() {
-  for (const [id, el] of tiles) {
-    el.classList.toggle("selected", S.selection.has(id));
-    el.classList.toggle("focus", S.focus === id && !S.selection.has(id));
-  }
+  for (const [id, el] of tiles) markSelected(id, el);
+}
+
+function markSelected(id: string, el: HTMLElement) {
+  el.classList.toggle("selected", S.selection.has(id));
+  el.classList.toggle("focus", S.focus === id && !S.selection.has(id));
 }
 
 function selectOnly(id: string) {
@@ -1244,6 +1272,7 @@ content.addEventListener("contextmenu", (e) => {
     ...(one?.link ? [{ label: linkLabel(one.link), run: () => openLink(one.link) }] : []),
     "-",
     { label: allFav ? "Remove from Favorites" : "Add to Favorites", kbd: "F", run: () => setFavorite(sel, !allFav) },
+    { label: sel.length > 1 ? `Copy ${fmtInt(sel.length)} Images` : "Copy Image", kbd: "⌘C", run: () => copyImages() },
     { label: sel.length > 1 ? "Copy Paths" : "Copy Path", run: () => copyText(sel.map((i) => i.path).join("\n")) },
     "-",
     { label: "Move to Trash…", kbd: "⌘⌫", danger: true, run: () => trash() },
@@ -1258,6 +1287,27 @@ async function copyText(text: string) {
     fail(e);
   }
 }
+
+/** Puts the selected images, or the one in the viewer, on the clipboard. */
+async function copyImages() {
+  const ids = viewer.open ? viewer.ids.slice(viewer.i, viewer.i + 1) : selected().map((i) => i.id);
+  if (!ids.length) return;
+  try {
+    await Library.copy(ids);
+    toast(`Copied ${plural(ids.length, "image")}`);
+  } catch (e) {
+    fail(e);
+  }
+}
+
+/** Whether copying means text: some is selected, or a field has the focus. */
+const copiesText = () => !!document.activeElement?.matches("input:not([type=range]), textarea") || !!getSelection()?.toString();
+// Edit › Copy, where the web view passes it on; ⌘C comes as a key press.
+document.addEventListener("copy", (e) => {
+  if (copiesText()) return;
+  e.preventDefault();
+  copyImages();
+});
 
 // ---------------------------------------------------------------- editing
 
@@ -1478,6 +1528,7 @@ function inspectOne(img: Image) {
         <dt>Dimensions</dt><dd>${img.width ? `${dims(img)} px` : "—"}</dd>
         <dt>File size</dt><dd>${fmtBytes(img.size)}</dd>
         <dt>Kind</dt><dd>${KIND_LABEL[img.kind]}</dd>
+        <dt>Added</dt><dd>${fmtDate(img.added)}</dd>
         <dt>Modified</dt><dd>${fmtDate(img.modified)}</dd>
         <dt>Folder</dt><dd title="${esc(img.path)}">${esc(folderPath(img))}</dd>
       </dl>
@@ -1651,7 +1702,45 @@ const viewer = {
   panY: 0,
   info: true,
   natural: { w: 0, h: 0 },
+  version: "", // of the image on show
 };
+
+/** A full image, loading or loaded. */
+interface Full { el: HTMLImageElement; version: string; ready: boolean; done: Promise<void> }
+/** The full images of the one on show and its neighbours, by image ID, so
+ * flipping to the next doesn't wait. */
+const fulls = new Map<string, Full>();
+
+function loadFull(img: Image): Full {
+  const have = fulls.get(img.id);
+  if (have?.version === img.version) return have;
+  const el = new window.Image();
+  el.src = fullURL(img);
+  const full: Full = { el, version: img.version, ready: false, done: Promise.resolve() };
+  // Decoded before it shows, so it doesn't appear in strips.
+  full.done = el.decode().then(() => void (full.ready = true), () => {});
+  fulls.set(img.id, full);
+  return full;
+}
+
+/** Forgets full images but those of ids. Taking the address away stops the
+ * ones still loading, and the conversions they wait for. */
+function dropFulls(ids: string[] = []) {
+  for (const [id, full] of fulls) {
+    if (ids.includes(id)) continue;
+    fulls.delete(id);
+    full.el.removeAttribute("src");
+  }
+}
+
+function showPhoto(el: HTMLImageElement) {
+  const photo = viewerEl.querySelector("img.photo")!;
+  if (photo === el) return;
+  el.className = "photo";
+  el.alt = "";
+  el.draggable = false;
+  photo.replaceWith(el);
+}
 
 function openViewer(startId?: string) {
   const items = list();
@@ -1698,6 +1787,7 @@ function closeViewer() {
   viewer.open = false;
   viewerEl.hidden = true;
   viewerEl.innerHTML = "";
+  dropFulls();
   const id = viewer.ids[viewer.i];
   if (id && S.selection.size <= 1) selectOnly(id);
   content.focus({ preventScroll: true });
@@ -1711,20 +1801,36 @@ function showCurrent() {
   viewer.zoom = 0;
   viewer.panX = viewer.panY = 0;
   viewer.natural = { w: img.width, h: img.height };
-  const photo = viewerEl.querySelector<HTMLImageElement>("img.photo")!;
+  viewer.version = img.version;
   viewerEl.querySelector<HTMLImageElement>(".ambient")!.src = thumbURL(img);
-  // The thumbnail shows at once; the full image replaces it once loaded.
-  photo.src = thumbURL(img);
-  const full = new window.Image();
-  full.onload = () => {
-    if (viewer.ids[viewer.i] !== img.id || !viewer.open) return;
+  const full = loadFull(img);
+  const showFull = () => {
     // A preview of a HEIC or RAW file can be smaller than the original:
     // zoom is measured against the original's size when it is known.
-    if (!img.width) viewer.natural = { w: full.naturalWidth, h: full.naturalHeight };
-    photo.src = full.src;
-    layoutPhoto(false);
+    if (!img.width) viewer.natural = { w: full.el.naturalWidth, h: full.el.naturalHeight };
+    showPhoto(full.el);
   };
-  full.src = fullURL(img);
+  if (full.ready) showFull();
+  else {
+    // The thumbnail shows at once; the full image replaces it once loaded.
+    const thumb = new window.Image();
+    thumb.src = thumbURL(img);
+    showPhoto(thumb);
+  }
+  const near = [viewer.i, viewer.i + 1, viewer.i - 1].flatMap((i) => viewer.ids[i] ?? []);
+  dropFulls(near);
+  full.done.then(() => {
+    if (!viewer.open || fulls.get(img.id) !== full || viewer.ids[viewer.i] !== img.id) return;
+    if (full.ready) {
+      showFull();
+      layoutPhoto(false);
+    }
+    // The neighbours wait until this one is there.
+    for (const id of near) {
+      const next = S.images.get(id);
+      if (next) loadFull(next);
+    }
+  });
   renderViewerChrome();
   renderFilmstrip();
   layoutPhoto(false);
@@ -1734,14 +1840,17 @@ function showCurrent() {
   }
 }
 
-/** Drops images that are gone from the library from the viewer. When the one
- * on show is, the next takes its place. */
+/** Takes changes of the library into the viewer: images that are gone leave it,
+ * and when the one on show does, the next takes its place. */
 function syncViewer() {
   if (!viewer.open) return;
   const shown = viewer.ids[viewer.i]!;
   const before = viewer.ids.slice(0, viewer.i).filter((id) => S.images.has(id)).length;
   const ids = viewer.ids.filter((id) => S.images.has(id));
-  if (ids.length === viewer.ids.length) return renderViewerChrome();
+  if (ids.length === viewer.ids.length) {
+    // The file on show may have been edited.
+    return current()?.version === viewer.version ? renderViewerChrome() : showCurrent();
+  }
   viewer.ids = ids;
   viewer.i = clamp(before, 0, Math.max(0, ids.length - 1));
   if (ids[viewer.i] !== shown) return showCurrent();
@@ -1753,7 +1862,7 @@ function renderViewerChrome() {
   const img = current();
   if (!img) return;
   viewerEl.querySelector(".title b")!.textContent = img.name;
-  viewerEl.querySelector(".title span")!.textContent = `${fmtInt(viewer.i + 1)} of ${fmtInt(viewer.ids.length)} · ${fmtDate(img.modified)}`;
+  viewerEl.querySelector(".title span")!.textContent = `${fmtInt(viewer.i + 1)} of ${fmtInt(viewer.ids.length)} · ${fmtDate(dateOf(img))}`;
   const fav = viewerEl.querySelector<HTMLElement>("[data-act=fav]")!;
   fav.classList.toggle("on", img.favorite);
   fav.innerHTML = img.favorite ? icons.heartFill : icons.heart;
@@ -1981,6 +2090,7 @@ function runCommand(cmd: string) {
     case "openViewer": openViewer(); break;
     case "quickLook": if (focusId) Library.quickLook(focusId).catch(fail); break;
     case "reveal": if (focusId) Library.reveal(focusId).catch(fail); break;
+    case "copy": copyImages(); break;
     case "trash": trash(); break;
     case "layoutJustified": setLayout("justified"); break;
     case "layoutGrid": setLayout("grid"); break;
@@ -2009,6 +2119,11 @@ const BROWSER_SHORTCUTS: Record<string, string> = {
 
 document.addEventListener("keydown", (e) => {
   if (isIME(e)) return;
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "c" && !copiesText()) {
+    e.preventDefault();
+    if (!e.repeat) copyImages();
+    return;
+  }
   if (viewer.open) return viewerKey(e);
   const t = e.target as HTMLElement;
   const typing = t.matches("input, textarea, [contenteditable]");
@@ -2114,10 +2229,10 @@ events.folders.on((folders) => {
   else schedule("chrome", "sidebar", "toolbar", "grid");
 });
 
-events.images.on(({ folder, images }) => {
+events.images.on(({ images, gone }) => {
   const old = new Map<string, Image>();
   for (const id of editing.keys()) if (S.images.has(id)) old.set(id, S.images.get(id)!);
-  for (const [id, img] of S.images) if (img.folder === folder) S.images.delete(id);
+  for (const id of gone) S.images.delete(id);
   for (const img of images) {
     const mine = old.get(img.id);
     S.images.set(img.id, mine ? { ...img, rating: mine.rating, favorite: mine.favorite, tags: mine.tags } : img);
@@ -2135,12 +2250,12 @@ events.folderRemoved.on((folder) => {
 });
 
 events.imageUpdates.on((updates) => {
-  let resized = false;
+  let resized: "no" | "off screen" | "on screen" = "no";
   let selectedChanged = false;
   for (const u of updates) {
     const img = S.images.get(u.id);
     if (!img) continue;
-    if (img.width !== u.width || img.height !== u.height) resized = true;
+    if ((img.width !== u.width || img.height !== u.height) && resized !== "on screen") resized = tiles.has(u.id) ? "on screen" : "off screen";
     if (S.selection.has(u.id)) selectedChanged = true;
     img.width = u.width;
     img.height = u.height;
@@ -2148,9 +2263,13 @@ events.imageUpdates.on((updates) => {
     img.weights = u.weights;
     img.colors = u.colors;
   }
+  // The grid's cells are the same whatever the images' shape.
+  if (S.layout === "justified") {
+    if (resized === "on screen") layoutDirty = true;
+    else if (resized === "off screen" && !sizesTimer) layoutForSizes();
+  }
   if (S.f.colors.size || S.f.shapes.size || S.f.minRes || S.sortKey === "dimensions") refresh();
   else {
-    if (resized) layoutDirty = true;
     schedule("grid", "filterbar", "status");
     if (selectedChanged || !S.selection.size) schedule("inspector");
   }
