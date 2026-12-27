@@ -6,20 +6,26 @@
 
 <p align="center">A fast, quiet image viewer for macOS.<br>Add your folders, then browse, filter and look closer, without copying a single file.</p>
 
-![Eagle showing a library of images, with the colour filter bar and the inspector](docs/screenshot.png)
+![Eagle showing a library of paintings and prints, with smart folders and nested folders in the sidebar and a painting's caption, palette and tags in the inspector](docs/screenshot.webp)
 
 ## What it does
 
-Eagle indexes folders where they are. Nothing is imported, copied or moved, and new files show up as soon as they land in a folder you've added.
+Eagle indexes folders where they are. Nothing is imported, copied or moved, and new files show up as soon as they land in a folder you've added. To add one, press ⌘O or drag it from Finder into the window. Hidden files, apps and photo libraries inside a folder are skipped.
 
 - **Library.** Browse in a justified layout that keeps each image's shape, or in an even grid. Images are grouped by the date they were added, newest first (or sorted by date modified, name, size or dimensions), and the thumbnail size is adjustable. Large libraries stay smooth because only what's on screen is drawn.
 - **Sidebar.** All Images, Recent (added in the last 30 days), Favorites and Untagged; your smart folders; each folder you've added, with its subfolders as a tree (⌥-click an arrow to open or close everything inside it); and your tags. Drag its edge to make it wider or narrower, or double-click the edge for the usual width.
-- **Smart folders.** Choose filters or search, then click **Save…** in the filter bar (or press ⌥⌘N) to keep them as a smart folder. It covers the part of the library you were looking at, and stays up to date as images come in. Right-click one to edit its filters, rename or delete it.
+- **Smart folders.** Choose filters or search, then click **Save…** in the filter bar (or press ⌥⌘N) to keep them as a smart folder. It covers the part of the library you were looking at, and stays up to date as images come in. Right-click one to edit its filters, rename or delete it; deleting one leaves its images where they are.
 - **Filters.** Filter by colour, file type, shape (landscape, portrait, square, panorama), resolution, rating and date. Search matches file names, captions, authors, tags and folder names as you type. Every image gets a five-colour palette when it's indexed, which is what colour filtering uses.
 - **Inspector.** For one image: its caption, palette, rating, favourite, tags and file details. For several: their shared palette, and rating and tagging for all of them at once. With nothing selected: a summary of what's in view.
-- **Viewer.** Full-window viewing with fit and 1:1 zoom, pinch to zoom, drag to pan, a filmstrip and an info panel.
+- **Viewer.** Full-window viewing with fit and 1:1 zoom, pinch or double-click to zoom, drag to pan, a filmstrip and an info panel.
 - **Captions.** A text file saved next to an image becomes its caption. See [Captions from sidecar files](#captions-from-sidecar-files).
 - **File handling.** Copy images to paste them in Finder or another app, Quick Look, Show in Finder, Open with the default app, and Move to Trash with Undo.
+
+| Filter by colour | Look closer |
+| --- | --- |
+| ![The library filtered to images with blue in them, with Save… in the filter bar to keep the filter as a smart folder](docs/filter.webp) | ![A landscape painting in the viewer, with zoom controls and a filmstrip](docs/viewer.webp) |
+
+<sub>The artworks shown are in the public domain, from [The Met's Open Access collection](https://metmuseum.github.io/).</sub>
 
 Supported formats are JPEG, PNG, GIF, WebP, HEIC, TIFF, BMP, AVIF, JPEG XL and camera RAW (ARW, CR2, CR3, NEF, RAF, DNG, ORF, RW2, PEF, SRW). Formats a web view can't show are converted to JPEG previews with macOS's `sips`.
 
@@ -54,8 +60,8 @@ The images appear with their captions as soon as they're downloaded, at the top:
 | ⌘O | Add a folder |
 | ⌘F | Search |
 | ← → ↑ ↓ | Move between images; with ⇧, extend the selection |
-| ⌘A | Select all |
-| Space or Return | Open in the viewer |
+| ⌘A / Esc | Select all / clear the selection |
+| Space, Return or ⌘↓ | Open in the viewer |
 | 1–5 / 0 | Rate / clear the rating |
 | F | Favourite |
 | ⌘C | Copy the selected images |
@@ -68,7 +74,7 @@ The images appear with their captions as soon as they're downloaded, at the top:
 | ⌥⌘N | Save the search and filters as a smart folder |
 | ⌘I | Show or hide the inspector |
 
-In the viewer: ← → move between images, + − zoom, 0 fits the image to the window, 1 shows it at actual size, I toggles the info panel, ⌘C copies the image on show, ⌘⌫ moves it to the Trash, and Esc or Space closes it.
+In the viewer: ← → move between images, + − zoom, 0 fits the image to the window, 1 shows it at actual size, I toggles the info panel, F marks a favourite, ⌘C copies the image on show, ⌘⌫ moves it to the Trash, and Esc or Space closes it.
 
 ⌘-click or ⇧-click a colour swatch to filter by several colours at once.
 
@@ -115,13 +121,14 @@ Other scripts:
 ### Releasing
 
 1. Set `version` in `package.json` and add a `## <version>` section to `CHANGELOG.md`; it becomes the release notes the update window shows.
-2. Commit, then tag and push: `git tag v0.2.0 && git push origin main v0.2.0`.
+2. Commit, then tag and push, with the same version in the tag: `git tag v<version> && git push origin main v<version>`. The workflow stops if the tag doesn't match `package.json` or the changelog has no section for it.
 
 The [Release workflow](.github/workflows/release.yml) then builds a universal app, signs it with the Developer ID, notarizes it, and publishes it to GitHub Releases with its signed update. Installed copies update to it. It reads these repository secrets:
 
 | Secret | What |
 | --- | --- |
 | `MACOS_CERTIFICATE` | The Developer ID Application `.p12`, base64-encoded |
+| `MACOS_CERTIFICATE_PASSWORD` | The password of the `.p12`, if it has one |
 | `APPLE_API_KEY`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | The App Store Connect API key (`.p8`), its ID and its issuer ID, for notarization |
 | `MYGO_UPDATER_PRIVATE_KEY` | The secret key that signs updates, from `mygo keygen`. Installed apps accept only updates signed with it, so keep a copy safe |
 
@@ -146,4 +153,4 @@ The [Release workflow](.github/workflows/release.yml) then builds a universal ap
 | `.github/workflows/release.yml` | Builds, signs, notarizes and publishes a release when a version tag is pushed |
 | `CHANGELOG.md` | Release notes, one section per version |
 
-The library (folders, smart folders, ratings, favourites and tags) is saved in `~/Library/Application Support/Eagle/library.json`. The save before the last is kept next to it as `library.json.bak`, which Eagle opens if the library file is damaged. Thumbnails, previews and the index are kept in `~/Library/Caches/Eagle/`. Ratings and tags live in Eagle's library, not in your image files. Development builds use `Eagle Dev` in place of `Eagle` for both folders.
+The library (folders, smart folders, ratings, favourites and tags) is saved in `~/Library/Application Support/Eagle/library.json`. The save before the last is kept next to it as `library.json.bak`, which Eagle opens if the library file is damaged; the damaged file is kept too, as `library.damaged-<date>.json`. Thumbnails, previews and the index are kept in `~/Library/Caches/Eagle/`. Ratings and tags live in Eagle's library, not in your image files. Development builds use `Eagle Dev` in place of `Eagle` for both folders.
