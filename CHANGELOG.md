@@ -4,6 +4,7 @@
 
 - The sidebar shows folders inside folders, as deep as they go. ⌥-click an arrow to open or close everything inside, and right-click a subfolder to show it in Finder.
 - Smart folders: save a search and filters under a name, and the images that match are always one click away in the sidebar.
+- The sidebar can be made wider or narrower by dragging its edge. Double-click the edge for the usual width.
 - Images are sorted by when they were added, so new downloads come first even when their files carry an older date. Recent goes by it too. Date Modified is still in the Sort menu.
 - ⌘C copies the selected images, to paste them in Finder or another app.
 - When files change, only those files are read again, not the whole folder.

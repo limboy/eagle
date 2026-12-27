@@ -40,15 +40,22 @@ function fmtDate(ms: number): string {
   return `${dateFmt.format(ms)}, ${timeFmt.format(ms)}`;
 }
 
-function groupLabel(ms: number): string {
+/** The heading an image of a date goes under, and the dates it is for. */
+function dateGroup(ms: number): { label: string; from: number; to: number } {
   const today = startOfDay();
-  if (ms >= today) return "Today";
-  if (ms >= today - DAY) return "Yesterday";
-  if (ms >= today - 6 * DAY) return "This Week";
+  const week = today - 6 * DAY;
+  if (ms >= today) return { label: "Today", from: today, to: Infinity };
+  if (ms >= today - DAY) return { label: "Yesterday", from: today - DAY, to: today };
+  if (ms >= week) return { label: "This Week", from: week, to: today - DAY };
   const d = new Date(ms);
   const now = new Date();
-  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()) return `Earlier in ${monthFmt.format(d)}`;
-  return monthYearFmt.format(d);
+  const month = new Date(d.getFullYear(), d.getMonth());
+  const thisMonth = month.getTime() === new Date(now.getFullYear(), now.getMonth()).getTime();
+  return {
+    label: thisMonth ? `Earlier in ${monthFmt.format(d)}` : monthYearFmt.format(d),
+    from: month.getTime(),
+    to: Math.min(week, new Date(d.getFullYear(), d.getMonth() + 1).getTime()),
+  };
 }
 
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e)).replace(/^mygo: /, "");
@@ -163,11 +170,13 @@ const emptyFilters = (): Filters => ({
   query: "", colors: new Set(), kinds: new Set(), shapes: new Set(), minRes: 0, minRating: 0, date: "any",
 });
 
-interface Prefs { layout: Layout; zoom: number; inspector: boolean; filterbar: boolean; sortKey: SortKey; sortDir: 1 | -1 }
+interface Prefs { layout: Layout; zoom: number; sidebar: number; inspector: boolean; filterbar: boolean; sortKey: SortKey; sortDir: 1 | -1 }
+/** How wide the sidebar can be, in pixels. */
+const SIDEBAR = { min: 180, usual: 240, max: 480 };
 const PREFS_KEY = "eagle.prefs.v1";
 const EXPANDED_KEY = "eagle.expanded.v1";
 function loadPrefs(): Prefs {
-  const base: Prefs = { layout: "justified", zoom: 220, inspector: true, filterbar: true, sortKey: "added", sortDir: -1 };
+  const base: Prefs = { layout: "justified", zoom: 220, sidebar: SIDEBAR.usual, inspector: true, filterbar: true, sortKey: "added", sortDir: -1 };
   try {
     return { ...base, ...JSON.parse(localStorage.getItem(PREFS_KEY) ?? "{}") };
   } catch {
@@ -211,7 +220,7 @@ function saveExpanded() {
 }
 
 function savePrefs() {
-  const p: Prefs = { layout: S.layout, zoom: S.zoom, inspector: S.inspector, filterbar: S.filterbar, sortKey: S.sortKey, sortDir: S.sortDir };
+  const p: Prefs = { layout: S.layout, zoom: S.zoom, sidebar: S.sidebar, inspector: S.inspector, filterbar: S.filterbar, sortKey: S.sortKey, sortDir: S.sortDir };
   try {
     localStorage.setItem(PREFS_KEY, JSON.stringify(p));
   } catch {
@@ -409,7 +418,59 @@ function renderChrome() {
   win.classList.toggle("welcome", isWelcome());
   win.classList.toggle("no-inspector", !S.inspector);
   $("#filterbar").classList.toggle("collapsed", !S.filterbar);
+  fitSidebar();
 }
+
+// ---------------------------------------------------------------- sidebar width
+
+const sideEdge = $("#side-resize");
+/** The widest the sidebar can be now, with room left for the images. */
+const sidebarMax = () => clamp(innerWidth - (S.inspector && !isWelcome() ? 300 : 0) - 400, SIDEBAR.usual, SIDEBAR.max);
+/** The width shown: the one chosen, or less while the window is too narrow. */
+const sidebarWidth = () => clamp(S.sidebar, SIDEBAR.min, sidebarMax());
+
+function fitSidebar() {
+  const w = sidebarWidth();
+  document.documentElement.style.setProperty("--sidebar-w", `${w}px`);
+  sideEdge.setAttribute("aria-valuemin", String(SIDEBAR.min));
+  sideEdge.setAttribute("aria-valuemax", String(sidebarMax()));
+  sideEdge.setAttribute("aria-valuenow", String(w));
+}
+fitSidebar();
+window.addEventListener("resize", fitSidebar);
+
+function setSidebar(width: number) {
+  S.sidebar = clamp(Math.round(width), SIDEBAR.min, sidebarMax());
+  fitSidebar();
+}
+
+let sideDrag: { x: number; width: number } | null = null;
+// Without this the edge takes the focus, and the arrow keys with it.
+sideEdge.addEventListener("mousedown", (e) => e.preventDefault());
+sideEdge.addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  sideDrag = { x: e.clientX, width: sidebarWidth() };
+  sideEdge.setPointerCapture(e.pointerId);
+});
+sideEdge.addEventListener("pointermove", (e) => {
+  if (sideDrag && e.clientX !== sideDrag.x + sidebarWidth() - sideDrag.width) setSidebar(sideDrag.width + e.clientX - sideDrag.x);
+});
+sideEdge.addEventListener("lostpointercapture", () => {
+  sideDrag = null;
+  savePrefs();
+});
+sideEdge.addEventListener("dblclick", () => {
+  setSidebar(SIDEBAR.usual);
+  savePrefs();
+});
+sideEdge.addEventListener("keydown", (e) => {
+  const by = { ArrowLeft: -10, ArrowRight: 10 }[e.key];
+  if (!by || e.metaKey || e.ctrlKey || e.altKey) return;
+  e.preventDefault();
+  e.stopPropagation();
+  setSidebar(sidebarWidth() + by);
+  savePrefs();
+});
 
 /** What tells an element from its siblings, for patch to find it again. */
 function keyOf(node: Node): string {
@@ -1244,11 +1305,15 @@ function computeLayout() {
   const items = list();
   const groups: { label: string; items: Image[] }[] = [];
   if (S.sortKey === "modified" || S.sortKey === "added") {
+    // Working out the heading is slow, and most have that of the one before.
+    let group = { label: "", from: 0, to: 0 };
     for (const img of items) {
-      const label = groupLabel(dateOf(img));
-      const last = groups[groups.length - 1];
-      if (last && last.label === label) last.items.push(img);
-      else groups.push({ label, items: [img] });
+      const date = dateOf(img);
+      if (!(date >= group.from && date < group.to)) {
+        group = dateGroup(date);
+        if (groups[groups.length - 1]?.label !== group.label) groups.push({ label: group.label, items: [] });
+      }
+      groups[groups.length - 1]!.items.push(img);
     }
   } else groups.push({ label: "", items });
 
