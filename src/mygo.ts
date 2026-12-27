@@ -102,9 +102,53 @@ export interface Progress {
   total: number;
 }
 
+/**
+ * SmartFolder is a saved search: it shows the images that match its rule,
+ * whichever they are at the time. Pages do the matching.
+ */
+export interface SmartFolder {
+  id: string;
+  name: string;
+  rule: SmartRule;
+}
+
+/**
+ * SmartRule is what the images of a smart folder have in common: where they
+ * are, and the filters that were on when it was saved. An empty condition
+ * lets every image through.
+ */
+export interface SmartRule {
+  scope: SmartScope;
+  query: string;
+  colors: string[];
+  kinds: Kind[];
+  shapes: string[];
+  minRes: number;
+  minRating: number;
+  /**
+   * Date is a range up to now, such as "week", and DateBy the date it is
+   * about, "added" or "modified".
+   */
+  date: string;
+  dateBy: string;
+}
+
+/**
+ * SmartScope is the part of the library a smart folder looks in: "all",
+ * "recent", "favorites", "untagged", "folder" with its ID and subfolder, or
+ * "tag".
+ */
+export interface SmartScope {
+  kind: string;
+  folder: string;
+  dir: string;
+  tag: string;
+}
+
 /** Snapshot is the whole library. */
 export interface Snapshot {
   folders: Folder[];
+  smart: SmartFolder[];
   images: Image[];
 }
 
@@ -144,14 +188,19 @@ export const Library = {
   copy: bind<[string[]], void>("Library.Copy", (ids: string[]) => [ids]),
   /** OpenExternally opens an image in the app the system opens it with. */
   openExternally: bind<[string], void>("Library.OpenExternally", (id: string) => [id]),
-  /** OpenFolder opens one of the library's folders in Finder. */
-  openFolder: bind<[string], void>("Library.OpenFolder", (id: string) => [id]),
+  /**
+   * OpenFolder opens one of the library's folders in Finder, or its subfolder
+   * dir when it isn't "".
+   */
+  openFolder: bind<[string, string], void>("Library.OpenFolder", (id: string, dir: string) => [id, dir]),
   /** OpenLink opens a web link, such as an image's source, in the browser. */
   openLink: bind<[string], void>("Library.OpenLink", (url: string) => [url]),
   /** QuickLook shows an image in the Quick Look panel. */
   quickLook: bind<[string], void>("Library.QuickLook", (id: string) => [id]),
   /** RemoveFolder takes a folder out of the library. Its files stay on disk. */
   removeFolder: bind<[string], void>("Library.RemoveFolder", (id: string) => [id]),
+  /** RemoveSmartFolder removes a smart folder. Its images stay in the library. */
+  removeSmartFolder: bind<[string], void>("Library.RemoveSmartFolder", (id: string) => [id]),
   /** RemoveTag removes a tag from images. */
   removeTag: bind<[string[], string], void>("Library.RemoveTag", (ids: string[], tag: string) => [ids, tag]),
   /** Rescan compares a folder with the disk again and takes in what changed. */
@@ -163,6 +212,11 @@ export const Library = {
   restore: bind<[string[]], void>("Library.Restore", (ids: string[]) => [ids]),
   /** Reveal shows an image in Finder. */
   reveal: bind<[string], void>("Library.Reveal", (id: string) => [id]),
+  /**
+   * SaveSmartFolder adds a smart folder, or replaces the one with its ID. It
+   * returns it as it was saved, with the ID of a new one.
+   */
+  saveSmartFolder: bind<[SmartFolder], SmartFolder>("Library.SaveSmartFolder", (s: SmartFolder) => [s]),
   /** SetFavorite marks images as favorites, or not. */
   setFavorite: bind<[string[], boolean], void>("Library.SetFavorite", (ids: string[], favorite: boolean) => [ids, favorite]),
   /** SetRating rates images from 0, unrated, to 5 stars. */

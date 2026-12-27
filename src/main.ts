@@ -2,7 +2,7 @@
 // and the viewer. Go owns the library (src/mygo.ts is generated from it);
 // this page keeps a copy of it and renders what the user asks to see.
 import { isMyGo, onFileDrop } from "mygo-runtime";
-import { Library, events, type Folder, type Image, type Kind } from "./mygo";
+import { Library, events, type Folder, type Image, type Kind, type SmartFolder, type SmartRule } from "./mygo";
 import { icons } from "./icons";
 
 if (isMyGo()) document.documentElement.classList.add("mygo");
@@ -74,7 +74,8 @@ type Layout = "justified" | "grid";
 type Source =
   | { kind: "all" | "recent" | "favorites" | "untagged" }
   | { kind: "folder"; id: string; dir: string }
-  | { kind: "tag"; tag: string };
+  | { kind: "tag"; tag: string }
+  | { kind: "smart"; id: string };
 
 const COLORS = [
   { name: "red", hex: "#E5484D" },
@@ -164,6 +165,7 @@ const emptyFilters = (): Filters => ({
 
 interface Prefs { layout: Layout; zoom: number; inspector: boolean; filterbar: boolean; sortKey: SortKey; sortDir: 1 | -1 }
 const PREFS_KEY = "eagle.prefs.v1";
+const EXPANDED_KEY = "eagle.expanded.v1";
 function loadPrefs(): Prefs {
   const base: Prefs = { layout: "justified", zoom: 220, inspector: true, filterbar: true, sortKey: "added", sortDir: -1 };
   try {
@@ -183,8 +185,30 @@ const S = {
   selection: new Set<string>(),
   anchor: null as string | null,
   focus: null as string | null,
-  expanded: new Set<string>(),
+  /** Folders open in the sidebar, by nodeKey. */
+  expanded: loadExpanded(),
+  smart: new Map<string, Smart>(),
+  /** The smart folder whose filters are being edited. */
+  editing: null as string | null,
 };
+
+const nodeKey = (folder: string, dir: string) => (dir ? `${folder}/${dir}` : folder);
+function loadExpanded(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) ?? "[]"));
+  } catch {
+    return new Set();
+  }
+}
+function saveExpanded() {
+  // Those of folders taken out of the library are forgotten.
+  const keys = [...S.expanded].filter((k) => S.folders.some((f) => k === f.id || k.startsWith(f.id + "/")));
+  try {
+    localStorage.setItem(EXPANDED_KEY, JSON.stringify(keys));
+  } catch {
+    // As for preferences.
+  }
+}
 
 function savePrefs() {
   const p: Prefs = { layout: S.layout, zoom: S.zoom, inspector: S.inspector, filterbar: S.filterbar, sortKey: S.sortKey, sortDir: S.sortDir };
@@ -199,7 +223,9 @@ function savePrefs() {
 
 /** The date images are grouped and filtered by: when they were added, unless
  * they are sorted by when they were modified. */
-const dateOf = (img: Image) => (S.sortKey === "modified" ? img.modified : img.added);
+type DateBy = "added" | "modified";
+const dateBy = (): DateBy => (S.sortKey === "modified" ? "modified" : "added");
+const dateOf = (img: Image) => img[dateBy()];
 
 function inSource(img: Image, src: Source = S.source): boolean {
   switch (src.kind) {
@@ -215,6 +241,10 @@ function inSource(img: Image, src: Source = S.source): boolean {
       return img.tags.includes(src.tag);
     case "folder":
       return img.folder === src.id && (!src.dir || img.dir === src.dir || img.dir.startsWith(src.dir + "/"));
+    case "smart": {
+      const smart = S.smart.get(src.id);
+      return !!smart && inSmart(img, smart);
+    }
   }
 }
 
@@ -229,9 +259,8 @@ function wordsMatch(img: Image, query: string): boolean {
   return true;
 }
 
-function matches(img: Image, except?: keyof Filters): boolean {
-  const f = S.f;
-  if (except !== "query" && f.query && !wordsMatch(img, f.query)) return false;
+/** Whether an image passes filters, leaving out one of them. */
+function passes(img: Image, f: Filters, by: DateBy, except?: keyof Filters): boolean {
   if (except !== "colors" && f.colors.size && !img.colors.some((c) => f.colors.has(c))) return false;
   if (except !== "kinds" && f.kinds.size && !f.kinds.has(img.kind)) return false;
   if (except !== "shapes" && f.shapes.size) {
@@ -247,10 +276,12 @@ function matches(img: Image, except?: keyof Filters): boolean {
       f.date === "week" ? now - 7 * DAY :
       f.date === "month" ? now - 30 * DAY :
       new Date(new Date().getFullYear(), 0, 1).getTime();
-    if (dateOf(img) < since) return false;
+    if (img[by] < since) return false;
   }
-  return true;
+  // The words last, as they take the longest.
+  return except === "query" || !f.query || wordsMatch(img, f.query);
 }
+const matches = (img: Image, except?: keyof Filters) => passes(img, S.f, dateBy(), except);
 
 const hasFilters = () => {
   const f = S.f;
@@ -270,24 +301,38 @@ function compare(a: Image, b: Image): number {
   return d * S.sortDir || collator.compare(a.name, b.name) || (a.id < b.id ? -1 : 1);
 }
 
+/** Grows whenever the images or what is known of them changed. */
+let revision = 0;
+
+/** The images of the source on show, before filters. */
+function members(): Image[] {
+  if (membersOf.revision !== revision || membersOf.source !== S.source) {
+    const images: Image[] = [];
+    for (const img of S.images.values()) if (inSource(img)) images.push(img);
+    membersOf = { revision, source: S.source, images };
+  }
+  return membersOf.images;
+}
+let membersOf: { revision: number; source: Source | null; images: Image[] } = { revision: -1, source: null, images: [] };
+
 let listCache: Image[] | null = null;
 function list(): Image[] {
-  if (!listCache) {
-    listCache = [];
-    for (const img of S.images.values()) if (inSource(img) && matches(img)) listCache.push(img);
-    listCache.sort(compare);
-  }
+  listCache ??= members().filter((img) => matches(img)).sort(compare);
   return listCache;
 }
 
 function sourceImages(except?: keyof Filters): Image[] {
-  const out: Image[] = [];
-  for (const img of S.images.values()) if (inSource(img) && (except === undefined || matches(img, except))) out.push(img);
-  return out;
+  return except === undefined ? members() : members().filter((img) => matches(img, except));
 }
 
-/** Recomputes the list after the library or the filters changed. */
+/** Recomputes the list after the library changed. */
 function refresh() {
+  revision++;
+  refilter();
+}
+
+/** Recomputes the list after only the filters or the order changed. */
+function refilter() {
   const before = listCache;
   listCache = null;
   const after = list();
@@ -366,38 +411,136 @@ function renderChrome() {
   $("#filterbar").classList.toggle("collapsed", !S.filterbar);
 }
 
+/** What tells an element from its siblings, for patch to find it again. */
+function keyOf(node: Node): string {
+  if (!(node instanceof HTMLElement)) return "";
+  const d = node.dataset;
+  const [name, value] = Object.entries({ key: d.key, src: d.src, folder: d.folder, smart: d.smart, tag: d.tag, chip: d.chip, color: d.color, act: d.act }).find(([, v]) => v !== undefined) ?? [];
+  return name ? `${name} ${value} ${d.dir ?? ""}` : "";
+}
+
+/** Makes an element's content the given HTML, changing only what differs.
+ * WebKit doesn't hover an element put under a resting pointer until the
+ * pointer moves, so replacing them all would make buttons blink. */
+function patch(el: Element, html: string) {
+  const t = document.createElement("template");
+  t.innerHTML = html;
+  patchChildren(el, t.content);
+}
+
+function patchChildren(el: Element, next: ParentNode & Node) {
+  const blank = (n: Node) => n.nodeType === Node.TEXT_NODE && !n.nodeValue!.trim();
+  const want = [...next.childNodes].filter((n) => !blank(n));
+  const wanted = new Set(want.map(keyOf));
+  // What is gone goes first, so what stays needn't move.
+  const keyed = new Map<string, ChildNode>();
+  for (const n of [...el.childNodes]) {
+    const key = keyOf(n);
+    if (blank(n) || !wanted.has(key) && key) n.remove();
+    else if (key) keyed.set(key, n);
+  }
+  let at = el.firstChild;
+  for (const n of want) {
+    const key = keyOf(n);
+    const old = key ? keyed.get(key) : at && !keyOf(at) ? at : undefined;
+    if (!old || old.nodeName !== n.nodeName) {
+      el.insertBefore(n, at);
+      continue;
+    }
+    if (old === at) at = at.nextSibling;
+    else el.insertBefore(old, at);
+    if (old.isEqualNode(n)) continue;
+    if (!(old instanceof Element && n instanceof Element)) {
+      old.nodeValue = n.nodeValue;
+      continue;
+    }
+    for (const { name } of [...old.attributes]) if (!n.hasAttribute(name)) old.removeAttribute(name);
+    for (const { name, value } of n.attributes) if (old.getAttribute(name) !== value) old.setAttribute(name, value);
+    patchChildren(old, n);
+  }
+  while (at) {
+    const rest = at.nextSibling;
+    at.remove();
+    at = rest;
+  }
+}
+
 // ---------------------------------------------------------------- sidebar
 
-function renderSidebar() {
-  const imgs = [...S.images.values()];
+/** A folder in the tree of the sidebar, with the images in it and below. */
+interface TreeNode { name: string; dir: string; count: number; children: Map<string, TreeNode> }
+interface Stats { recent: number; favorites: number; untagged: number; bytes: number; trees: Map<string, TreeNode>; tags: Map<string, number> }
+
+/** What the sidebar counts, counted again only when the library changed. */
+function stats(): Stats {
+  if (statsOf?.revision === revision) return statsOf.stats;
+  const st: Stats = { recent: 0, favorites: 0, untagged: 0, bytes: 0, trees: new Map(), tags: new Map() };
   const recentSince = Date.now() - RECENT_DAYS * DAY;
-  const n = {
-    all: imgs.length,
-    recent: imgs.filter((i) => i.added >= recentSince).length,
-    favorites: imgs.filter((i) => i.favorite).length,
-    untagged: imgs.filter((i) => i.tags.length === 0).length,
-  };
-  const subdirs = new Map<string, Map<string, number>>();
-  const tags = new Map<string, number>();
-  let bytes = 0;
-  for (const img of imgs) {
+  const dirs = new Map<string, Map<string, number>>();
+  for (const img of S.images.values()) {
+    if (img.added >= recentSince) st.recent++;
+    if (img.favorite) st.favorites++;
+    if (!img.tags.length) st.untagged++;
+    for (const t of img.tags) st.tags.set(t, (st.tags.get(t) ?? 0) + 1);
+    st.bytes += img.size;
     if (img.dir) {
-      const top = img.dir.split("/")[0]!;
-      let m = subdirs.get(img.folder);
-      if (!m) subdirs.set(img.folder, (m = new Map()));
-      m.set(top, (m.get(top) ?? 0) + 1);
+      let m = dirs.get(img.folder);
+      if (!m) dirs.set(img.folder, (m = new Map()));
+      m.set(img.dir, (m.get(img.dir) ?? 0) + 1);
     }
-    for (const t of img.tags) tags.set(t, (tags.get(t) ?? 0) + 1);
-    bytes += img.size;
   }
+  for (const [folder, counts] of dirs) {
+    const root: TreeNode = { name: "", dir: "", count: 0, children: new Map() };
+    st.trees.set(folder, root);
+    for (const [dir, count] of counts) {
+      let at = root;
+      for (const name of dir.split("/")) {
+        let next = at.children.get(name);
+        if (!next) at.children.set(name, (next = { name, dir: at.dir ? `${at.dir}/${name}` : name, count: 0, children: new Map() }));
+        next.count += count;
+        at = next;
+      }
+    }
+  }
+  statsOf = { revision, stats: st };
+  return st;
+}
+let statsOf: { revision: number; stats: Stats } | null = null;
+
+/** The node of a folder's tree at dir, "" being the folder itself. */
+function treeNode(folder: string, dir: string): TreeNode | undefined {
+  let at = stats().trees.get(folder);
+  for (const name of dir ? dir.split("/") : []) at = at?.children.get(name);
+  return at;
+}
+
+let sidebarHTML = "";
+function renderSidebar() {
+  const st = stats();
   const src = S.source;
   const active = (k: string) => src.kind === k;
   const item = (key: string, icon: string, label: string, count: number) =>
     `<button type="button" class="side-item${active(key) ? " active" : ""}" data-src="${key}">${icon}<span class="label">${label}</span><span class="count">${fmtInt(count)}</span></button>`;
 
+  const indent = (depth: number) => `style="padding-left:${6 + depth * 14}px"`;
+  const disclose = (open: boolean, some: boolean) =>
+    `<span class="disclose${open ? " open" : ""}${some ? "" : " none"}" data-toggle>${icons.chevron}</span>`;
+  /** The subfolders of a node, and theirs where they are open. */
+  const branch = (f: Folder, node: TreeNode | undefined, depth: number): string => {
+    if (!node?.children.size || !S.expanded.has(nodeKey(f.id, node.dir))) return "";
+    return [...node.children.values()].sort((a, b) => collator.compare(a.name, b.name)).map((sub) => {
+      const on = src.kind === "folder" && src.id === f.id && src.dir === sub.dir;
+      const open = S.expanded.has(nodeKey(f.id, sub.dir));
+      return `<button type="button" class="side-item folder${on ? " active" : ""}" data-folder="${f.id}" data-dir="${esc(sub.dir)}" title="${esc(`${f.path}/${sub.dir}`)}" ${indent(depth)}${sub.children.size ? ` aria-expanded="${open}"` : ""}>
+        ${disclose(open, sub.children.size > 0)}
+        ${icons.folder}<span class="label">${esc(sub.name)}</span><span class="count">${fmtInt(sub.count)}</span></button>${branch(f, sub, depth + 1)}`;
+    }).join("");
+  };
+
   let folders = "";
   for (const f of S.folders) {
-    const subs = [...(subdirs.get(f.id) ?? new Map<string, number>())].sort((a, b) => collator.compare(a[0], b[0]));
+    const tree = st.trees.get(f.id);
+    const some = !!tree?.children.size;
     const open = S.expanded.has(f.id);
     const isActive = src.kind === "folder" && src.id === f.id && !src.dir;
     let ring = "";
@@ -406,21 +549,15 @@ function renderSidebar() {
       const pct = Math.min(100, (done / total) * 100);
       ring = `<span class="ring" title="Indexing ${fmtInt(done)} of ${fmtInt(total)} (${Math.floor(pct)}%)" role="progressbar" aria-valuenow="${Math.floor(pct)}" aria-valuemin="0" aria-valuemax="100"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><circle cx="7" cy="7" r="5.25"/><circle cx="7" cy="7" r="5.25" pathLength="100" stroke-dasharray="${pct.toFixed(1)} 100"/></svg></span>`;
     }
-    folders += `<button type="button" class="side-item folder${isActive ? " active" : ""}${f.missing ? " missing" : ""}" data-folder="${f.id}" title="${esc(f.path)}">
-      <span class="disclose${open ? " open" : ""}${subs.length ? "" : " none"}" data-toggle="${f.id}">${icons.chevron}</span>
-      ${f.missing ? icons.folderAlert : icons.folder}<span class="label">${esc(f.name)}</span>${ring}<span class="count">${fmtInt(f.count)}</span></button>`;
-    if (open) {
-      for (const [dir, count] of subs) {
-        const on = src.kind === "folder" && src.id === f.id && src.dir === dir;
-        folders += `<button type="button" class="side-item child${on ? " active" : ""}" data-folder="${f.id}" data-dir="${esc(dir)}">${icons.folder}<span class="label">${esc(dir)}</span><span class="count">${fmtInt(count)}</span></button>`;
-      }
-    }
+    folders += `<button type="button" class="side-item folder${isActive ? " active" : ""}${f.missing ? " missing" : ""}" data-folder="${f.id}" title="${esc(f.path)}"${some ? ` aria-expanded="${open}"` : ""}>
+      ${disclose(open, some)}
+      ${f.missing ? icons.folderAlert : icons.folder}<span class="label">${esc(f.name)}</span>${ring}<span class="count">${fmtInt(f.count)}</span></button>${branch(f, tree, 1)}`;
   }
   if (!S.folders.length) {
     folders = `<button type="button" class="add-folder" data-act="add-folder">${icons.folderPlus}<span>Add Folder…</span></button>`;
   }
 
-  const topTags = [...tags].sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0])).slice(0, 12);
+  const topTags = [...st.tags].sort((a, b) => b[1] - a[1] || collator.compare(a[0], b[0])).slice(0, 12);
   const tagHTML = topTags
     .map(([t, c]) => {
       const on = src.kind === "tag" && src.tag === t;
@@ -428,76 +565,105 @@ function renderSidebar() {
     })
     .join("");
 
-  // WebKit doesn't hover freshly inserted elements until the mouse moves, so
-  // the section's + button and the row's highlight would blink off and back
-  // on. Carry the hover over to the new elements until the pointer moves.
-  const sidebar = $("#sidebar");
-  const hoverable = () => [...sidebar.querySelectorAll<HTMLElement>(".side-section, .side-item")];
-  const hovered = hoverable().flatMap((el, i) => (el.matches(":hover") ? [i] : []));
+  const counts = smartCounts();
+  const smarts = [...S.smart.values()].sort((a, b) => collator.compare(a.name, b.name)).map((m) => {
+    const on = src.kind === "smart" ? src.id === m.id : S.editing === m.id;
+    return `<button type="button" class="side-item${on ? " active" : ""}" data-smart="${m.id}" title="${esc(describe(m).join(" · "))}">${icons.smart}<span class="label">${esc(m.name)}</span><span class="count">${fmtInt(counts.get(m.id) ?? 0)}</span></button>`;
+  }).join("");
 
-  sidebar.innerHTML = `
+  const html = `
     <div class="side-scroll">
       <div class="side-section">
         <div class="side-heading">Library</div>
-        ${item("all", icons.photos, "All Images", n.all)}
-        ${item("recent", icons.clock, "Recent", n.recent)}
-        ${item("favorites", icons.heart, "Favorites", n.favorites)}
-        ${item("untagged", icons.tag, "Untagged", n.untagged)}
+        ${item("all", icons.photos, "All Images", S.images.size)}
+        ${item("recent", icons.clock, "Recent", st.recent)}
+        ${item("favorites", icons.heart, "Favorites", st.favorites)}
+        ${item("untagged", icons.tag, "Untagged", st.untagged)}
       </div>
-      <div class="side-section">
+      ${S.folders.length || smarts ? `<div class="side-section" data-key="smart">
+        <div class="side-heading"><span>Smart Folders</span><button type="button" data-act="save-smart" aria-label="Save the filters as a smart folder" title="Save the filters as a smart folder (⌥⌘N)">${icons.plus}</button></div>
+        ${smarts}
+      </div>` : ""}
+      <div class="side-section" data-key="folders">
         <div class="side-heading"><span>Folders</span><button type="button" data-act="add-folder" aria-label="Add folder" title="Add Folder… (⌘O)">${icons.plus}</button></div>
         ${folders}
       </div>
-      ${topTags.length ? `<div class="side-section"><div class="side-heading">Tags</div>${tagHTML}</div>` : ""}
+      ${topTags.length ? `<div class="side-section" data-key="tags"><div class="side-heading">Tags</div>${tagHTML}</div>` : ""}
     </div>
-    ${imgs.length ? `<div class="side-foot num">${plural(imgs.length, "image")} · ${fmtBytes(bytes)}</div>` : ""}`;
-
-  if (hovered.length) {
-    const now = hoverable();
-    for (const i of hovered) now[i]?.classList.add("hovered");
-    const clear = () => sidebar.querySelectorAll(".hovered").forEach((el) => el.classList.remove("hovered"));
-    sidebar.addEventListener("pointermove", clear, { once: true });
-    sidebar.addEventListener("pointerleave", clear, { once: true });
-  }
+    ${S.images.size ? `<div class="side-foot num">${plural(S.images.size, "image")} · ${fmtBytes(st.bytes)}</div>` : ""}`;
+  if (html === sidebarHTML) return;
+  sidebarHTML = html;
+  patch($("#sidebar"), html);
 }
 
 $("#sidebar").addEventListener("click", (e) => {
   const t = e.target as HTMLElement;
   const toggle = t.closest<HTMLElement>("[data-toggle]");
   if (toggle && !toggle.classList.contains("none")) {
-    const id = toggle.dataset.toggle!;
-    if (S.expanded.has(id)) S.expanded.delete(id);
-    else S.expanded.add(id);
-    schedule("sidebar");
+    const { folder, dir } = toggle.closest<HTMLElement>("[data-folder]")!.dataset;
+    // As in Finder, ⌥ opens or closes everything below too.
+    expand(folder!, dir ?? "", !S.expanded.has(nodeKey(folder!, dir ?? "")), e.altKey);
     return;
   }
   if (t.closest("[data-act=add-folder]")) return void addFolder();
-  const el = t.closest<HTMLElement>("[data-src],[data-folder],[data-tag]");
+  if (t.closest("[data-act=save-smart]")) return saveSmart();
+  const el = t.closest<HTMLElement>("[data-src],[data-folder],[data-tag],[data-smart]");
   if (!el) return;
   if (el.dataset.src) setSource({ kind: el.dataset.src as "all" });
   else if (el.dataset.folder) setSource({ kind: "folder", id: el.dataset.folder, dir: el.dataset.dir ?? "" });
   else if (el.dataset.tag) setSource({ kind: "tag", tag: el.dataset.tag });
+  else if (el.dataset.smart) setSource({ kind: "smart", id: el.dataset.smart });
 });
 
+/** Opens or closes a folder in the sidebar, with deep everything below it. */
+function expand(folder: string, dir: string, open: boolean, deep = false) {
+  const set = (dir: string) => {
+    if (open) S.expanded.add(nodeKey(folder, dir));
+    else S.expanded.delete(nodeKey(folder, dir));
+  };
+  set(dir);
+  if (deep) {
+    const all = (node: TreeNode) => {
+      for (const sub of node.children.values()) {
+        if (sub.children.size) set(sub.dir);
+        all(sub);
+      }
+    };
+    const node = treeNode(folder, dir);
+    if (node) all(node);
+  }
+  saveExpanded();
+  schedule("sidebar");
+}
+
 $("#sidebar").addEventListener("contextmenu", (e) => {
-  const el = (e.target as HTMLElement).closest<HTMLElement>("[data-folder]");
-  if (!el || el.dataset.dir) return;
+  const at = { x: e.clientX, y: e.clientY };
+  const el = (e.target as HTMLElement).closest<HTMLElement>("[data-folder],[data-smart]");
+  if (!el) return;
   e.preventDefault();
+  if (el.dataset.smart) return smartMenu(S.smart.get(el.dataset.smart)!, at);
   const id = el.dataset.folder!;
-  openMenu({ x: e.clientX, y: e.clientY }, [
-    { label: "Show in Finder", run: () => Library.openFolder(id).catch(fail) },
-    { label: "Look for Changes", run: () => Library.rescan(id).catch(fail) },
-    "-",
-    {
+  const dir = el.dataset.dir ?? "";
+  const node = treeNode(id, dir);
+  const nested = [...(node?.children.values() ?? [])].some((sub) => sub.children.size);
+  openMenu(at, [
+    { label: "Show in Finder", run: () => Library.openFolder(id, dir).catch(fail) },
+    ...(dir ? [] : [{ label: "Look for Changes", run: () => Library.rescan(id).catch(fail) }]),
+    ...(nested ? ["-" as const, { label: "Expand All", run: () => expand(id, dir, true, true) }, { label: "Collapse All", run: () => expand(id, dir, false, true) }] : []),
+    ...(dir ? [] : ["-" as const, {
       label: "Remove from Library",
       danger: true,
-      run: () => Library.removeFolder(id).then(() => toast(`Removed ${folderName(id) || "the folder"}. Its files are untouched.`)).catch(fail),
-    },
+      run: () => {
+        const name = folderName(id);
+        Library.removeFolder(id).then(() => toast(`Removed ${name || "the folder"}. Its files are untouched.`)).catch(fail);
+      },
+    }]),
   ]);
 });
 
 function setSource(src: Source) {
   S.source = src;
+  if (src.kind === "smart") S.editing = null;
   S.selection.clear();
   S.focus = S.anchor = null;
   content.scrollTop = 0;
@@ -513,11 +679,189 @@ function sourceTitle(): string {
     case "favorites": return "Favorites";
     case "untagged": return "Untagged";
     case "tag": return src.tag;
+    case "smart": return S.smart.get(src.id)?.name ?? "Smart Folder";
     case "folder": {
       const name = folderName(src.id) || "Folder";
       return src.dir ? `${name} › ${src.dir.replaceAll("/", " › ")}` : name;
     }
   }
+}
+
+// ---------------------------------------------------------------- smart folders
+
+/** A saved search: where to look and what for. */
+interface Smart { id: string; name: string; scope: Source; f: Filters; by: DateBy }
+
+function toSmart(s: SmartFolder): Smart {
+  const { scope, ...r } = s.rule;
+  return {
+    id: s.id,
+    name: s.name,
+    scope:
+      scope.kind === "folder" ? { kind: "folder", id: scope.folder, dir: scope.dir } :
+      scope.kind === "tag" ? { kind: "tag", tag: scope.tag } :
+      scope.kind === "recent" || scope.kind === "favorites" || scope.kind === "untagged" ? { kind: scope.kind } :
+      { kind: "all" },
+    f: {
+      query: r.query, colors: new Set(r.colors), kinds: new Set(r.kinds), shapes: new Set(r.shapes as Shape[]),
+      minRes: r.minRes, minRating: r.minRating, date: (r.date || "any") as DateRange,
+    },
+    by: r.dateBy === "modified" ? "modified" : "added",
+  };
+}
+
+function toRule({ scope, f, by }: Pick<Smart, "scope" | "f" | "by">): SmartRule {
+  return {
+    scope: {
+      kind: scope.kind,
+      folder: scope.kind === "folder" ? scope.id : "",
+      dir: scope.kind === "folder" ? scope.dir : "",
+      tag: scope.kind === "tag" ? scope.tag : "",
+    },
+    query: f.query, colors: [...f.colors], kinds: [...f.kinds], shapes: [...f.shapes],
+    minRes: f.minRes, minRating: f.minRating, date: f.date, dateBy: by,
+  };
+}
+
+const inSmart = (img: Image, m: Smart) => inSource(img, m.scope) && passes(img, m.f, m.by);
+
+/** What a smart folder looks for, in words. */
+function describe({ scope, f, by }: Pick<Smart, "scope" | "f" | "by">): string[] {
+  const cap = (s: string) => s[0]!.toUpperCase() + s.slice(1);
+  const out: string[] = [];
+  if (f.colors.size) out.push([...f.colors].map(cap).join(", "));
+  if (f.query) out.push(`“${f.query}”`);
+  if (f.kinds.size) out.push([...f.kinds].join(", "));
+  if (f.shapes.size) out.push(SHAPES.filter((x) => f.shapes.has(x.id)).map((x) => x.label).join(", "));
+  if (f.minRes) out.push(RESOLUTIONS.find((x) => x.min === f.minRes)?.chip ?? `${f.minRes} px and up`);
+  if (f.minRating) out.push(f.minRating === 5 ? "★★★★★" : `${"★".repeat(f.minRating)} and up`);
+  if (f.date !== "any") out.push(`${cap(by)} ${DATES.find((d) => d.id === f.date)!.label.toLowerCase()}`);
+  if (scope.kind === "folder") out.push(scope.dir.split("/").pop() || folderName(scope.id) || "a folder not in the library");
+  else if (scope.kind !== "all") out.push(scope.kind === "tag" ? scope.tag : cap(scope.kind));
+  return out.length ? out : ["All Images"];
+}
+
+/** How many images each smart folder has. Going through the library for each
+ * takes a while, so while it keeps changing, as when it is indexed, they are
+ * counted once a second. */
+function smartCounts(): Map<string, number> {
+  if (counted.revision === revision || !S.smart.size) return counted.counts;
+  const wait = counted.at + 1000 - performance.now();
+  if (wait > 0) {
+    countTimer ||= window.setTimeout(() => {
+      countTimer = 0;
+      schedule("sidebar");
+    }, wait + 10);
+    return counted.counts;
+  }
+  const counts = new Map<string, number>();
+  for (const m of S.smart.values()) {
+    let n = 0;
+    for (const img of S.images.values()) if (inSmart(img, m)) n++;
+    counts.set(m.id, n);
+  }
+  counted = { revision, at: performance.now(), counts };
+  return counts;
+}
+let counted = { revision: -1, at: -1e9, counts: new Map<string, number>() };
+let countTimer = 0;
+
+function keepSmart(s: SmartFolder): Smart {
+  const m = toSmart(s);
+  S.smart.set(m.id, m);
+  counted.at = -1e9; // count it now
+  return m;
+}
+
+const canSaveSmart = () => S.source.kind !== "smart" && !S.editing && (hasFilters() || !!S.f.query);
+
+/** Saves where the user is and the filters that are on as a smart folder. */
+function saveSmart() {
+  if (isWelcome()) return;
+  if (viewer.open) closeViewer();
+  if (S.editing) return void updateSmart();
+  if (!canSaveSmart()) {
+    if (!S.filterbar) {
+      S.filterbar = true;
+      savePrefs();
+      schedule("chrome");
+    }
+    return toast(S.source.kind === "smart" ? "To change this smart folder, right-click it and choose Edit Filters" : "Choose filters or search first, then save them as a smart folder");
+  }
+  const what = { scope: S.source, f: S.f, by: dateBy() };
+  const anchor = S.filterbar ? $("#filterbar").querySelector<HTMLElement>("[data-act=save-smart]") : null;
+  askName(anchor ?? search.parentElement!, "New smart folder", describe(what).slice(0, 3).join(" · "), async (name) => {
+    try {
+      const m = keepSmart(await Library.saveSmartFolder({ id: "", name, rule: toRule(what) }));
+      showSmart(m.id);
+      toast(`Saved ${m.name}`);
+    } catch (e) {
+      fail(e);
+    }
+  });
+}
+
+/** Shows a smart folder as it is saved, with no other filters on. */
+function showSmart(id: string) {
+  S.editing = null;
+  S.f = emptyFilters();
+  search.value = "";
+  setSource({ kind: "smart", id });
+}
+
+function smartMenu(m: Smart, at: { x: number; y: number }) {
+  openMenu(at, [
+    { label: "Edit Filters", run: () => editSmart(m) },
+    // The menu closes after this runs, so the question comes after that.
+    { label: "Rename…", run: () => void setTimeout(() => askName(at, "Rename smart folder", m.name, (name) => putSmart({ ...m, name }))) },
+    "-",
+    { label: "Delete Smart Folder", danger: true, run: () => removeSmart(m) },
+  ]);
+}
+
+async function putSmart(m: Smart): Promise<boolean> {
+  try {
+    keepSmart(await Library.saveSmartFolder({ id: m.id, name: m.name, rule: toRule(m) }));
+    refresh();
+    return true;
+  } catch (e) {
+    fail(e);
+    return false;
+  }
+}
+
+/** Puts the filters of a smart folder in the filter bar, to change them. */
+function editSmart(m: Smart) {
+  S.f = { ...m.f, colors: new Set(m.f.colors), kinds: new Set(m.f.kinds), shapes: new Set(m.f.shapes) };
+  search.value = S.f.query;
+  S.filterbar = true;
+  // Dates are about the one the folder was saved with.
+  if (m.f.date !== "any" && m.by !== dateBy()) S.sortKey = m.by;
+  savePrefs();
+  setSource(m.scope);
+  S.editing = m.id;
+}
+
+async function updateSmart() {
+  const m = S.editing && S.smart.get(S.editing);
+  if (!m || S.source.kind === "smart") return;
+  if (await putSmart({ ...m, scope: S.source, f: S.f, by: dateBy() })) {
+    showSmart(m.id);
+    toast(`Updated ${m.name}`);
+  }
+}
+
+async function removeSmart(m: Smart) {
+  try {
+    await Library.removeSmartFolder(m.id);
+  } catch (e) {
+    return fail(e);
+  }
+  S.smart.delete(m.id);
+  if (S.editing === m.id) S.editing = null;
+  if (S.source.kind === "smart" && S.source.id === m.id) setSource({ kind: "all" });
+  else refresh();
+  toast(`Deleted ${m.name}. Its images are untouched.`, { label: "Undo", run: () => void putSmart(m) });
 }
 
 // ---------------------------------------------------------------- toolbar
@@ -564,7 +908,7 @@ zoomInput.addEventListener("input", () => setZoom(Number(zoomInput.value)));
 $("#toggle-inspector").addEventListener("click", () => toggleInspector());
 function searchChanged() {
   S.f.query = search.value.trim();
-  refresh();
+  refilter();
 }
 // Half-typed words of an input method aren't searched for.
 search.addEventListener("input", (e) => {
@@ -577,7 +921,7 @@ search.addEventListener("keydown", (e) => {
     if (search.value) {
       search.value = "";
       S.f.query = "";
-      refresh();
+      refilter();
     } else search.blur();
     e.stopPropagation();
   } else if (e.key === "Enter" || e.key === "ArrowDown") {
@@ -590,7 +934,7 @@ search.addEventListener("keydown", (e) => {
 $("#search-clear").addEventListener("click", () => {
   search.value = "";
   S.f.query = "";
-  refresh();
+  refilter();
   search.focus();
 });
 $("#sort").addEventListener("click", (e) => openSortMenu(e.currentTarget as HTMLElement));
@@ -640,7 +984,7 @@ function renderFilterbar() {
   const chip = (id: string, label: string, value: string) =>
     `<button type="button" class="chip${value ? " on" : ""}" data-chip="${id}" aria-haspopup="true">${chipLabel(label, value)}${icons.chevronDown}</button>`;
 
-  $("#filterbar").innerHTML = `
+  patch($("#filterbar"), `
     <div class="swatches${f.colors.size ? " some" : ""}" role="group" aria-label="Filter by colour">${swatches}</div>
     ${chip("kinds", "Type", list2(kinds))}
     ${chip("shapes", "Shape", list2(shapes))}
@@ -648,7 +992,11 @@ function renderFilterbar() {
     ${chip("rating", "Rating", rating)}
     ${chip("date", "Date", date)}
     <span class="spacer"></span>
-    ${hasFilters() ? `<button type="button" class="link" data-act="clear-filters">Clear filters</button>` : ""}`;
+    <span class="filter-acts">${
+      S.editing
+        ? `<button type="button" class="link" data-act="cancel-smart">Cancel</button><button type="button" class="btn primary" data-act="update-smart" title="Save these filters in “${esc(S.smart.get(S.editing)?.name ?? "")}”">Update</button>`
+        : `${hasFilters() ? `<button type="button" class="link" data-act="clear-filters">Clear</button>` : ""}${canSaveSmart() ? `<button type="button" class="link" data-act="save-smart" title="Save as Smart Folder (⌥⌘N)">Save…</button>` : ""}`
+    }</span>`);
 }
 
 $("#filterbar").addEventListener("click", (e) => {
@@ -661,6 +1009,9 @@ $("#filterbar").addEventListener("click", (e) => {
   const chip = t.closest<HTMLElement>("[data-chip]");
   if (chip) return openFilterPopover(chip, chip.dataset.chip!);
   if (t.closest("[data-act=clear-filters]")) clearFilters();
+  else if (t.closest("[data-act=save-smart]")) saveSmart();
+  else if (t.closest("[data-act=update-smart]")) void updateSmart();
+  else if (t.closest("[data-act=cancel-smart]")) showSmart(S.editing!);
 });
 
 /** Picks a color to filter by; with ⌘ or ⇧ it adds to the colors picked. */
@@ -671,14 +1022,14 @@ function toggleColor(name: string, add = false) {
     if (!add) c.clear();
     c.add(name);
   }
-  refresh();
+  refilter();
 }
 
 function clearFilters() {
   const q = S.f.query;
   S.f = emptyFilters();
   S.f.query = q;
-  refresh();
+  refilter();
 }
 
 // ---------------------------------------------------------------- popovers and menus
@@ -710,7 +1061,10 @@ popover.addEventListener("click", (e) => {
   const el = (e.target as HTMLElement).closest<HTMLElement>("[data-act]");
   if (!el || !pop || el.hasAttribute("disabled")) return;
   const keepOpen = pop.act(el);
-  if (keepOpen && pop) popover.innerHTML = pop.render();
+  if (keepOpen && pop) {
+    popover.innerHTML = pop.render();
+    popover.querySelector("input")?.select();
+  }
   else closePopover();
 });
 document.addEventListener("mousedown", (e) => {
@@ -721,6 +1075,23 @@ document.addEventListener("mousedown", (e) => {
 }, true);
 window.addEventListener("blur", closePopover);
 window.addEventListener("resize", closePopover);
+
+/** Asks for a name in a popover. */
+function askName(at: HTMLElement | { x: number; y: number }, title: string, value: string, done: (name: string) => void) {
+  showPopover(at, () => `<div class="pop-title">${esc(title)}</div>
+    <div class="pop-name"><input type="text" value="${esc(value)}" maxlength="80" aria-label="Name" spellcheck="false"><button type="button" class="btn primary" data-act="name">Save</button></div>`,
+    () => {
+      const name = popover.querySelector("input")!.value.trim();
+      if (!name) return true;
+      done(name);
+    });
+  popover.querySelector("input")!.select();
+}
+popover.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || isIME(e) || !(e.target as HTMLElement).matches("input")) return;
+  e.preventDefault();
+  popover.querySelector<HTMLElement>("[data-act]")?.click();
+});
 
 const chk = (on: boolean) => `<span class="chk">${on ? icons.check : ""}</span>`;
 const popItem = (act: string, value: string, on: boolean, label: string, n?: number | string, extra = "") =>
@@ -778,7 +1149,7 @@ function openFilterPopover(anchor: HTMLElement, which: string) {
         else fl.date = "any";
         break;
     }
-    refresh();
+    refilter();
     // Lists of choices stay open; single choices close.
     return which === "kinds" || which === "shapes";
   });
@@ -798,8 +1169,7 @@ function openSortMenu(anchor: HTMLElement) {
         S.sortKey = key;
       } else S.sortDir = Number(el.dataset.v) as 1 | -1;
       savePrefs();
-      listCache = null;
-      refresh();
+      refilter();
       layoutDirty = true;
       return true;
     });
@@ -1123,9 +1493,10 @@ function renderEmpty() {
         untagged: ["Everything is tagged", "Every image has at least one tag."],
         tag: ["No images with this tag", ""],
         folder: ["No images here", "Images you put in this folder show up here."],
+        smart: ["No images match", src.kind === "smart" && S.smart.has(src.id) ? `This smart folder shows ${describe(S.smart.get(src.id)!).join(" · ")}.` : ""],
       };
       const [h, p] = copy[src.kind]!;
-      html = `<h3>${h}</h3>${p ? `<p>${p}</p>` : ""}`;
+      html = `<h3>${h}</h3>${p ? `<p>${esc(p)}</p>` : ""}`;
     }
   }
   empty.innerHTML = html;
@@ -1139,7 +1510,7 @@ $("#empty").addEventListener("click", (e) => {
   if (act === "add-folder") addFolder();
   else if (act === "clear-all") {
     S.f = emptyFilters();
-    refresh();
+    refilter();
   } else if (act === "rescan") Library.rescan(el.dataset.v!).catch(fail);
   else if (act === "remove-folder") Library.removeFolder(el.dataset.v!).catch(fail);
 });
@@ -1620,7 +1991,7 @@ $("#inspector").addEventListener("click", (e) => {
     case "palette": {
       const family = colorFamilyOf(v);
       S.f.colors = new Set([family]);
-      refresh();
+      refilter();
       break;
     }
     case "color": toggleColor(v); break;
@@ -2087,6 +2458,7 @@ function runCommand(cmd: string) {
   const focusId = viewer.open ? viewer.ids[viewer.i] : S.focus ?? [...S.selection][0];
   switch (cmd) {
     case "addFolder": addFolder(); break;
+    case "saveSmart": saveSmart(); break;
     case "openViewer": openViewer(); break;
     case "quickLook": if (focusId) Library.quickLook(focusId).catch(fail); break;
     case "reveal": if (focusId) Library.reveal(focusId).catch(fail); break;
@@ -2222,10 +2594,12 @@ if (isMyGo()) onFileDrop(({ paths }) => addPaths(paths));
 // ---------------------------------------------------------------- library events
 
 events.folders.on((folders) => {
-  const before = S.folders.length;
+  // Their names count in searches; how far indexing is does not.
+  const names = (fs: Folder[]) => fs.map((f) => `${f.id} ${f.name}`).join("\n");
+  const changed = names(folders) !== names(S.folders);
   S.folders = folders;
   if (S.source.kind === "folder" && !folders.some((f) => S.source.kind === "folder" && f.id === S.source.id)) S.source = { kind: "all" };
-  if (!before !== !folders.length) refresh();
+  if (changed) refresh();
   else schedule("chrome", "sidebar", "toolbar", "grid");
 });
 
@@ -2263,6 +2637,7 @@ events.imageUpdates.on((updates) => {
     img.weights = u.weights;
     img.colors = u.colors;
   }
+  revision++;
   // The grid's cells are the same whatever the images' shape.
   if (S.layout === "justified") {
     if (resized === "on screen") layoutDirty = true;
@@ -2281,6 +2656,7 @@ async function start() {
   try {
     const snap = await Library.snapshot();
     S.folders = snap.folders;
+    for (const s of snap.smart) keepSmart(s);
     for (const img of snap.images) S.images.set(img.id, img);
   } catch (e) {
     if (isMyGo()) fail(e);

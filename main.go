@@ -30,6 +30,7 @@ func menu() *mygo.Menu {
 		}},
 		{Label: "File", Submenu: []*mygo.MenuItem{
 			{Label: "Add Folder…", Accelerator: "CmdOrCtrl+O", Click: command("addFolder")},
+			{Label: "Save as Smart Folder…", Accelerator: "CmdOrCtrl+Alt+N", Click: command("saveSmart")},
 			mygo.Separator(),
 			{Label: "Open in Viewer", Accelerator: "CmdOrCtrl+Down", Click: command("openViewer")},
 			{Label: "Quick Look", Accelerator: "CmdOrCtrl+Y", Click: command("quickLook")},

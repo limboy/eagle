@@ -125,12 +125,12 @@ html:not(.mygo) .sidebar::before {
 }
 .side-heading button {
   display: grid; place-items: center;
-  width: 22px; height: 22px;
+  width: 22px; height: 22px; padding: 0;
   border: 0; border-radius: 5px; background: none;
   color: var(--text-2);
   opacity: 0; transition: opacity 0.15s;
 }
-.side-section:is(:hover, .hovered) .side-heading button, .side-heading button:focus-visible { opacity: 1; }
+.side-section:hover .side-heading button, .side-heading button:focus-visible { opacity: 1; }
 .side-heading button:hover { background: var(--fill-hover); }
 
 .side-item {
@@ -139,7 +139,7 @@ html:not(.mygo) .sidebar::before {
   border: 0; border-radius: 6px; background: none;
   text-align: left;
 }
-.side-item:is(:hover, .hovered) { background: var(--fill); }
+.side-item:hover { background: var(--fill); }
 .side-item.active { background: var(--fill-active); }
 .side-item.active .label { font-weight: 500; }
 .side-item .icon { color: var(--accent); }
@@ -156,7 +156,6 @@ html:not(.mygo) .sidebar::before {
 .side-item .disclose.open { transform: rotate(90deg); }
 .side-item .disclose.none { visibility: hidden; }
 .side-item.folder { padding-left: 6px; }
-.side-item.child { padding-left: 42px; }
 .side-item .dot { width: 9px; height: 9px; margin: 0 3px; border-radius: 50%; flex: none; }
 
 .side-item .ring { flex: none; display: grid; place-items: center; margin-right: -2px; }
@@ -282,6 +281,15 @@ html:not(.mygo) .sidebar::before {
 .chip.on .icon { color: var(--accent); }
 .chip strong { font-weight: 600; }
 .filterbar .spacer { flex: 1; }
+/* Always in sight, over the chips when there isn't room for all. */
+.filter-acts {
+  position: sticky; right: -16px;
+  display: flex; align-items: center; gap: 4px;
+  align-self: stretch; padding: 0 16px 0 8px; margin-right: -16px;
+  background: var(--canvas);
+}
+.filter-acts:empty { display: none; }
+.filter-acts .btn { height: 26px; padding: 0 12px; }
 .link { border: 0; background: none; color: var(--accent); padding: 4px 6px; border-radius: 5px; }
 .link:hover { background: var(--fill); }
 
@@ -641,6 +649,15 @@ dl.info dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; o
 .pop-item.danger { color: #e5484d; }
 .pop-item.danger:hover { background: #e5484d; color: #fff; }
 .pop-item[disabled] { opacity: 0.4; }
+.pop-name { display: flex; gap: 6px; padding: 2px 6px 4px 9px; }
+.pop-name input {
+  width: 220px; height: 26px; padding: 0 8px;
+  border: 0.5px solid var(--hairline-strong); border-radius: 6px; outline: 0;
+  background: var(--canvas); color: var(--text);
+  -webkit-user-select: text; user-select: text;
+}
+.pop-name .btn { height: 26px; }
+.pop-name input:focus { border-color: var(--accent); }
 .pop-sep { height: 0.5px; margin: 5px 9px; background: var(--hairline-strong); }
 .pop-foot { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 2px 9px; font-size: 11.5px; color: var(--text-2); }
 

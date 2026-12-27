@@ -13,7 +13,8 @@
 Eagle indexes folders where they are. Nothing is imported, copied or moved, and new files show up as soon as they land in a folder you've added.
 
 - **Library.** Browse in a justified layout that keeps each image's shape, or in an even grid. Images are grouped by the date they were added, newest first (or sorted by date modified, name, size or dimensions), and the thumbnail size is adjustable. Large libraries stay smooth because only what's on screen is drawn.
-- **Sidebar.** All Images, Recent (added in the last 30 days), Favorites and Untagged; each folder you've added, with its subfolders; and your tags.
+- **Sidebar.** All Images, Recent (added in the last 30 days), Favorites and Untagged; your smart folders; each folder you've added, with its subfolders as a tree (⌥-click an arrow to open or close everything inside it); and your tags.
+- **Smart folders.** Choose filters or search, then click **Save…** in the filter bar (or press ⌥⌘N) to keep them as a smart folder. It covers the part of the library you were looking at, and stays up to date as images come in. Right-click one to edit its filters, rename or delete it.
 - **Filters.** Filter by colour, file type, shape (landscape, portrait, square, panorama), resolution, rating and date. Search matches file names, captions, authors, tags and folder names as you type. Every image gets a five-colour palette when it's indexed, which is what colour filtering uses.
 - **Inspector.** For one image: its caption, palette, rating, favourite, tags and file details. For several: their shared palette, and rating and tagging for all of them at once. With nothing selected: a summary of what's in view.
 - **Viewer.** Full-window viewing with fit and 1:1 zoom, pinch to zoom, drag to pan, a filmstrip and an info panel.
@@ -64,6 +65,7 @@ The images appear with their captions as soon as they're downloaded, at the top:
 | ⌘1 / ⌘2 | Justified / grid layout |
 | ⌘= / ⌘− | Larger / smaller thumbnails |
 | ⇧⌘F | Show or hide the filter bar |
+| ⌥⌘N | Save the search and filters as a smart folder |
 | ⌘I | Show or hide the inspector |
 
 In the viewer: ← → move between images, + − zoom, 0 fits the image to the window, 1 shows it at actual size, I toggles the info panel, ⌘C copies the image on show, ⌘⌫ moves it to the Trash, and Esc or Space closes it.
@@ -131,6 +133,7 @@ The [Release workflow](.github/workflows/release.yml) then builds a universal ap
 | `folder.go` | Listing and watching folders, taking in what changed, and indexing |
 | `added_darwin.go` | When a file was added to its folder, as Finder tells it |
 | `library.go` | The library and what pages can call: folders, ratings and tags, clipboard, trash, and the `eagle://` scheme that serves thumbnails and previews |
+| `smart.go` | Smart folders: saving, changing and removing them |
 | `imaging.go` | Dimensions and orientation, thumbnails and previews, palettes and colour families |
 | `sidecar.go` | Finding and reading sidecar files: captions, authors and links |
 | `src/main.ts` | The whole interface: sidebar, grid, filters, inspector and viewer |
@@ -143,4 +146,4 @@ The [Release workflow](.github/workflows/release.yml) then builds a universal ap
 | `.github/workflows/release.yml` | Builds, signs, notarizes and publishes a release when a version tag is pushed |
 | `CHANGELOG.md` | Release notes, one section per version |
 
-The library (folders, ratings, favourites and tags) is saved in `~/Library/Application Support/Eagle/library.json`. The save before the last is kept next to it as `library.json.bak`, which Eagle opens if the library file is damaged. Thumbnails, previews and the index are kept in `~/Library/Caches/Eagle/`. Ratings and tags live in Eagle's library, not in your image files. Development builds use `Eagle Dev` in place of `Eagle` for both folders.
+The library (folders, smart folders, ratings, favourites and tags) is saved in `~/Library/Application Support/Eagle/library.json`. The save before the last is kept next to it as `library.json.bak`, which Eagle opens if the library file is damaged. Thumbnails, previews and the index are kept in `~/Library/Caches/Eagle/`. Ratings and tags live in Eagle's library, not in your image files. Development builds use `Eagle Dev` in place of `Eagle` for both folders.

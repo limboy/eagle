@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -101,8 +102,9 @@ type FolderImages struct {
 
 // Snapshot is the whole library.
 type Snapshot struct {
-	Folders []Folder `json:"folders"`
-	Images  []Image  `json:"images"`
+	Folders []Folder      `json:"folders"`
+	Smart   []SmartFolder `json:"smart"`
+	Images  []Image       `json:"images"`
 }
 
 // FoldersChanged is sent when folders are added, removed, recounted or make
@@ -146,6 +148,7 @@ type savedFolder struct {
 
 type savedLibrary struct {
 	Folders []savedFolder    `json:"folders"`
+	Smart   []SmartFolder    `json:"smart,omitempty"`
 	Meta    map[string]*meta `json:"meta"`
 }
 
@@ -163,6 +166,7 @@ type Library struct {
 	dataDir  string
 	cacheDir string
 	folders  []*folderState
+	smart    []SmartFolder
 	images   map[string]*Image
 	meta     map[string]*meta
 	cache    map[string]*cached
@@ -237,6 +241,7 @@ func (l *Library) start() {
 	if saved.Meta != nil {
 		l.meta = saved.Meta
 	}
+	l.smart = saved.Smart
 	for _, f := range saved.Folders {
 		l.folders = append(l.folders, newFolderState(f.ID, f.Path))
 	}
@@ -280,7 +285,7 @@ func loadLibrary(dir string) (saved savedLibrary, notice string, readOnly bool) 
 func (l *Library) Snapshot() Snapshot {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s := Snapshot{Folders: l.foldersLocked(), Images: make([]Image, 0, len(l.images))}
+	s := Snapshot{Folders: l.foldersLocked(), Smart: slices.Clone(l.smart), Images: make([]Image, 0, len(l.images))}
 	for _, f := range l.folders {
 		for _, img := range f.images {
 			s.Images = append(s.Images, *img)
@@ -447,15 +452,32 @@ func (l *Library) Reveal(id string) error {
 	return nil
 }
 
-// OpenFolder opens one of the library's folders in Finder.
-func (l *Library) OpenFolder(id string) error {
+// OpenFolder opens one of the library's folders in Finder, or its subfolder
+// dir when it isn't "".
+func (l *Library) OpenFolder(id, dir string) error {
 	l.mu.Lock()
 	f := l.folder(id)
 	l.mu.Unlock()
 	if f == nil {
 		return errors.New("no such folder")
 	}
-	return mygo.Shell.OpenPath(f.Path)
+	path, err := subfolder(f.Path, dir)
+	if err != nil {
+		return err
+	}
+	return mygo.Shell.OpenPath(path)
+}
+
+// subfolder returns the path of dir, separated by slashes, in root.
+func subfolder(root, dir string) (string, error) {
+	if dir == "" {
+		return root, nil
+	}
+	dir = filepath.FromSlash(dir)
+	if !filepath.IsLocal(dir) {
+		return "", errors.New("no such folder")
+	}
+	return filepath.Join(root, dir), nil
 }
 
 // OpenExternally opens an image in the app the system opens it with.
@@ -749,7 +771,7 @@ func (l *Library) saveLocked() {
 		l.saveMu.Lock()
 		defer l.saveMu.Unlock()
 		l.mu.Lock()
-		s := savedLibrary{Meta: l.meta}
+		s := savedLibrary{Meta: l.meta, Smart: l.smart}
 		for _, f := range l.folders {
 			s.Folders = append(s.Folders, savedFolder{ID: f.ID, Path: f.Path})
 		}
