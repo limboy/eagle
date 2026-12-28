@@ -2634,25 +2634,37 @@ toastEl.addEventListener("mouseleave", () => {
 
 // ---------------------------------------------------------------- drag and drop
 
+// Enters and leaves can't be counted to tell when a drag is over: a tile
+// removed under the pointer, as happens while indexing, never says it was
+// left. Instead the drop zone covers the page and takes the drag itself, and
+// goes away when left, or when the drag stops reporting.
 const dropzone = $("#dropzone");
-let dragDepth = 0;
+let dropTimer = 0;
 const hasFiles = (e: DragEvent) => [...(e.dataTransfer?.types ?? [])].includes("Files");
-window.addEventListener("dragenter", (e) => {
-  if (!hasFiles(e)) return;
-  dragDepth++;
+function showDropzone() {
+  clearTimeout(dropTimer);
+  // dragover repeats for as long as files are over the page, even held still.
+  dropTimer = window.setTimeout(hideDropzone, 1000);
+  if (dropzone.classList.contains("on")) return;
+  closePopover();
   dropzone.classList.add("on");
-});
-window.addEventListener("dragleave", () => {
-  dragDepth = Math.max(0, dragDepth - 1);
-  if (!dragDepth) dropzone.classList.remove("on");
+}
+function hideDropzone() {
+  clearTimeout(dropTimer);
+  dropzone.classList.remove("on");
+}
+window.addEventListener("dragenter", (e) => {
+  if (hasFiles(e)) showDropzone();
 });
 window.addEventListener("dragover", (e) => {
-  if (hasFiles(e)) e.preventDefault();
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  showDropzone();
 });
+dropzone.addEventListener("dragleave", hideDropzone);
 window.addEventListener("drop", (e) => {
   e.preventDefault();
-  dragDepth = 0;
-  dropzone.classList.remove("on");
+  hideDropzone();
 });
 if (isMyGo()) onFileDrop(({ paths }) => addPaths(paths));
 

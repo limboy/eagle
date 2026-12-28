@@ -819,8 +819,10 @@ dl.info dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; o
   opacity: 0; pointer-events: none;
   transition: opacity 0.18s;
 }
-.dropzone.on { opacity: 1; }
+.dropzone.on { opacity: 1; pointer-events: auto; }
 .dropzone-card {
+  /* Drags are entering and leaving the drop zone only, not its parts. */
+  pointer-events: none;
   display: flex; flex-direction: column; align-items: center; gap: 6px;
   width: 380px; padding: 36px 28px;
   border: 2px dashed color-mix(in srgb, var(--accent) 70%, transparent);
