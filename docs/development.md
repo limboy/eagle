@@ -10,7 +10,7 @@ Building Eagle needs macOS, [Go](https://go.dev) 1.27 or later and [Bun](https:/
 bun run install:app
 ```
 
-This builds Eagle for your Mac, installs it in `/Applications` (or `~/Applications` if `/Applications` isn't writable), replacing any copy already there, and opens it. Run it again after pulling changes to update. To install without opening, pass `--no-open` to `scripts/install.sh`; to install somewhere else, set `INSTALL_DIR`. It's signed with the Developer ID in `mygo.config.ts` when that identity is in your keychain, and not notarized.
+This builds Eagle (universal, like the releases, so that it can update to them), installs it in `/Applications` (or `~/Applications` if `/Applications` isn't writable), replacing any copy already there, and opens it. Run it again after pulling changes to update. To install without opening, pass `--no-open` to `scripts/install.sh`; to install somewhere else, set `INSTALL_DIR`. It's signed with the Developer ID in `mygo.config.ts` when that identity is in your keychain, and not notarized.
 
 ## Run it while you work
 

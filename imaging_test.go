@@ -68,7 +68,7 @@ func TestTurnedDimensionsFromThumbnail(t *testing.T) {
 			}
 			for _, size := range []int{720, 200} { // kept as it is, and scaled down
 				thumb := filepath.Join(dir, "thumb.jpg")
-				if err := makeJPEG(img, thumb, f.kind, size); err != nil {
+				if err := makeJPEG(img, thumb, f.kind, size, thumbQuality); err != nil {
 					t.Fatal(err)
 				}
 				w, h, err := displayedDimensions(img, f.kind, thumb)

@@ -176,6 +176,9 @@ type Library struct {
 	// edits counts changes to ratings, favorites and tags, so a scan can tell
 	// whether the list it sent was overtaken by one.
 	edits int
+	// imageGen changes whenever the set of live images, folders, or their
+	// dimensions changes, so cache pruning detects concurrent updates.
+	imageGen uint64
 
 	// notice tells the user about trouble reading the saved library, and
 	// readOnly keeps a library file that couldn't be read from being replaced.
@@ -184,9 +187,13 @@ type Library struct {
 
 	// saveMu keeps two saves from writing the same file at once. It is taken
 	// before mu.
-	saveMu     sync.Mutex
-	saveTimer  *time.Timer
-	cacheTimer *time.Timer
+	saveMu           sync.Mutex
+	saveTimer        *time.Timer
+	cacheTimer       *time.Timer
+	pruneMu          sync.Mutex
+	pruneTimer       *time.Timer
+	previewTrimTimer *time.Timer
+	maxPreviewBytes  int64
 	// work limits how many images indexing converts at once, and onDemand
 	// how many thumbnails pages wait for, which go ahead of indexing.
 	// previews limits how many images are converted for the viewer.
@@ -202,14 +209,15 @@ type Library struct {
 func newLibrary() *Library {
 	n := min(max(runtime.NumCPU()-2, 2), 6)
 	return &Library{
-		images:   map[string]*Image{},
-		meta:     map[string]*meta{},
-		cache:    map[string]*cached{},
-		trashed:  map[string]trashedFile{},
-		pending:  map[string]chan struct{}{},
-		work:     make(chan struct{}, n),
-		onDemand: make(chan struct{}, 3),
-		previews: make(chan struct{}, 2),
+		images:          map[string]*Image{},
+		meta:            map[string]*meta{},
+		cache:           map[string]*cached{},
+		trashed:         map[string]trashedFile{},
+		pending:         map[string]chan struct{}{},
+		work:            make(chan struct{}, n),
+		onDemand:        make(chan struct{}, 3),
+		previews:        make(chan struct{}, 2),
+		maxPreviewBytes: defaultMaxPreviewBytes,
 	}
 }
 
@@ -247,6 +255,9 @@ func (l *Library) start() {
 	}
 	folders := append([]*folderState(nil), l.folders...)
 	l.mu.Unlock()
+	if len(folders) == 0 {
+		l.schedulePrune()
+	}
 	for _, f := range folders {
 		go l.follow(f)
 	}
@@ -362,8 +373,10 @@ func (l *Library) RemoveFolder(id string) error {
 		delete(l.images, imgID)
 	}
 	l.folders = append(l.folders[:idx], l.folders[idx+1:]...)
+	l.imageGen++
 	folders := l.foldersLocked()
 	l.saveLocked()
+	l.schedulePruneLocked()
 	l.mu.Unlock()
 	_ = FolderRemoved.Broadcast(id)
 	_ = FoldersChanged.Broadcast(folders)
@@ -649,6 +662,7 @@ func (l *Library) addFolder(path string) (Folder, error) {
 	f := newFolderState(folderID(path), path)
 	l.mu.Lock()
 	l.folders = append(l.folders, f)
+	l.imageGen++
 	l.saveLocked()
 	folders := l.foldersLocked()
 	l.mu.Unlock()
@@ -848,10 +862,10 @@ func (l *Library) previewPath(img *Image) string {
 // ensureThumb returns the thumbnail of img, making it first if needed. Two
 // callers asking for the same one wait for the same work.
 func (l *Library) ensureThumb(img *Image) (string, error) {
-	return l.ensure(l.thumbPath(img), img, thumbSize)
+	return l.ensure(l.thumbPath(img), img, thumbSize, thumbQuality)
 }
 
-func (l *Library) ensure(dst string, img *Image, size int) (string, error) {
+func (l *Library) ensure(dst string, img *Image, size, quality int) (string, error) {
 	if fileExists(dst) {
 		return dst, nil
 	}
@@ -867,7 +881,7 @@ func (l *Library) ensure(dst string, img *Image, size int) (string, error) {
 	ch := make(chan struct{})
 	l.pending[dst] = ch
 	l.mu.Unlock()
-	err := makeJPEG(img.Path, dst, img.Kind, size)
+	err := makeJPEG(img.Path, dst, img.Kind, size, quality)
 	l.mu.Lock()
 	delete(l.pending, dst)
 	l.mu.Unlock()
@@ -914,11 +928,14 @@ func (h mediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	var file string
 	var err error
+	touchPreview := false
 	switch what {
 	case "thumb":
-		// A few at a time, so scrolling a large folder doesn't start
-		// hundreds of conversions.
-		if file = l.thumbPath(&cp); !fileExists(file) {
+		if useOriginalThumb(&cp) {
+			file = cp.Path
+		} else if file = l.thumbPath(&cp); !fileExists(file) {
+			// A few at a time, so scrolling a large folder doesn't start
+			// hundreds of conversions.
 			if !acquire(r.Context(), l.onDemand) {
 				return
 			}
@@ -934,8 +951,13 @@ func (h mediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if !acquire(r.Context(), l.previews) {
 				return
 			}
-			file, err = l.ensure(file, &cp, previewSize)
+			file, err = l.ensure(file, &cp, previewSize, previewQuality)
 			<-l.previews
+			if err == nil {
+				l.scheduleTrimPreviews()
+			}
+		} else {
+			touchPreview = true
 		}
 	default:
 		http.NotFound(w, r)
@@ -955,6 +977,10 @@ func (h mediaHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.NotFound(w, r)
 		return
+	}
+	if touchPreview && time.Since(st.ModTime()) >= previewTouchInterval {
+		now := time.Now()
+		_ = os.Chtimes(file, now, now)
 	}
 	w.Header().Set("Cache-Control", "max-age=31536000, immutable")
 	http.ServeContent(w, r, filepath.Base(file), st.ModTime(), f)

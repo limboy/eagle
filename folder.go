@@ -33,6 +33,7 @@ type folderState struct {
 	sidecars map[string]string // the stamp of each sidecar, by path
 
 	reported time.Time // when pages were last told how indexing is going
+	listed   bool      // true once the folder has completed a full listing
 }
 
 func newFolderState(id, path string) *folderState {
@@ -340,11 +341,20 @@ func (l *Library) sync(f *folderState, rels ...string) {
 		return
 	}
 	before := f.Folder
+	firstListed := false
+	if len(rels) == 1 && rels[0] == "" {
+		firstListed = !f.listed
+		f.listed = true
+	}
 	for _, id := range gone {
 		delete(f.images, id)
 		delete(l.images, id)
 	}
+	replacedVersion := false
 	for _, img := range changed {
+		if old := f.images[img.ID]; old != nil && old.Version != img.Version {
+			replacedVersion = true
+		}
 		// Read only now, so a rating given or a palette found while the folder
 		// was being listed isn't lost.
 		if m := l.meta[img.ID]; m != nil {
@@ -361,6 +371,12 @@ func (l *Library) sync(f *folderState, rels ...string) {
 	}
 	f.Count = len(f.images)
 	f.Missing = listErr != nil
+	if len(gone) > 0 || len(changed) > 0 || firstListed || before.Missing != f.Missing {
+		l.imageGen++
+	}
+	if len(gone) > 0 || replacedVersion || firstListed || (before.Missing && !f.Missing) {
+		l.schedulePruneLocked()
+	}
 	switch {
 	case len(todo) > 0 && f.Indexing != nil:
 		f.Indexing.Total += len(todo)
@@ -431,7 +447,7 @@ func (l *Library) read(f *folderState, images []*Image, fresh int) []*Image {
 					}
 				}
 			}
-			index[i] = c == nil || c.V < cacheVersion || img.Width == 0 || len(img.Palette) == 0 || !fileExists(l.thumbPath(img))
+			index[i] = c == nil || c.V < cacheVersion || img.Width == 0 || len(img.Palette) == 0 || (!useOriginalThumb(img) && !fileExists(l.thumbPath(img)))
 		})
 	}
 	wg.Wait()
@@ -514,28 +530,47 @@ func (l *Library) indexOne(img *Image) {
 	// The file may have changed again, or be gone, since it was queued.
 	current := func() bool { return l.images[img.ID] == img }
 	l.mu.Lock()
-	ok := current()
-	l.mu.Unlock()
-	if !ok {
+	if !current() {
+		l.mu.Unlock()
 		return
 	}
-	thumb, err := l.ensureThumb(img)
-	if err != nil {
-		return
-	}
-	l.mu.Lock()
-	w, h := img.Width, img.Height
-	old := l.cache[img.Version]
+	cp := *img
+	old := l.cache[cp.Version]
 	l.mu.Unlock()
-	if dw, dh, err := displayedDimensions(img.Path, img.Kind, thumb); err == nil {
+
+	var thumb string
+	src := cp.Path
+	if !useOriginalThumb(&cp) {
+		var err error
+		thumb, err = l.ensureThumb(&cp)
+		if err != nil {
+			return
+		}
+		src = thumb
+	}
+	w, h := cp.Width, cp.Height
+	if dw, dh, err := displayedDimensions(cp.Path, cp.Kind, thumb); err == nil {
 		w, h = dw, dh
 	}
 	c := &cached{V: cacheVersion, W: w, H: h}
 	if old != nil && len(old.Palette) > 0 {
 		c.Palette, c.Weights = old.Palette, old.Weights
-	} else if file, err := os.Open(thumb); err == nil {
-		palette, _ := extractPalette(file)
+	} else {
+		file, err := os.Open(src)
+		if err != nil {
+			return
+		}
+		palette, err := extractPalette(file)
 		file.Close()
+		if err != nil && thumb == "" {
+			// Original couldn't be decoded by Go (e.g. animated WebP); fall back to a JPEG thumbnail.
+			if t, terr := l.ensureThumb(&cp); terr == nil {
+				if tf, oerr := os.Open(t); oerr == nil {
+					palette, _ = extractPalette(tf)
+					tf.Close()
+				}
+			}
+		}
 		for _, s := range palette {
 			c.Palette = append(c.Palette, s.Hex)
 			c.Weights = append(c.Weights, s.Weight)
@@ -545,6 +580,9 @@ func (l *Library) indexOne(img *Image) {
 	defer l.mu.Unlock()
 	if !current() {
 		return
+	}
+	if img.Width != c.W || img.Height != c.H {
+		l.imageGen++
 	}
 	l.cache[img.Version] = c
 	l.applyCache(img, c)

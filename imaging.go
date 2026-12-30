@@ -61,13 +61,29 @@ var kindByExt = map[string]Kind{
 // preview for the viewer.
 var webSafe = map[Kind]bool{KindJPG: true, KindPNG: true, KindGIF: true, KindWEBP: true}
 
+// directThumbKind are static web-safe kinds that can be served directly as
+// grid thumbnails when already small enough, without writing a cached copy.
+var directThumbKind = map[Kind]bool{KindJPG: true, KindPNG: true, KindWEBP: true}
+
 // goDecodable kinds are read by Go's image packages.
 var goDecodable = map[Kind]bool{KindJPG: true, KindPNG: true, KindGIF: true, KindWEBP: true, KindTIFF: true, KindBMP: true}
 
 const (
-	thumbSize   = 720  // longest edge of grid thumbnails, in pixels
-	previewSize = 3200 // longest edge of viewer previews of non-web formats
+	thumbSize             = 512      // longest edge of grid thumbnails, in pixels
+	thumbQuality          = 75       // JPEG quality of grid thumbnails
+	thumbMaxOriginalBytes = 200 << 10 // max file size for serving an original directly as its thumbnail
+	previewSize           = 3200     // longest edge of viewer previews of non-web formats
+	previewQuality        = 82       // JPEG quality of viewer previews
 )
+
+// useOriginalThumb reports whether img can be served directly as its own
+// thumbnail without creating a cached JPEG copy.
+func useOriginalThumb(img *Image) bool {
+	return directThumbKind[img.Kind] &&
+		img.Width > 0 && img.Height > 0 &&
+		max(img.Width, img.Height) <= thumbSize &&
+		img.Size > 0 && img.Size <= thumbMaxOriginalBytes
+}
 
 // readDimensions returns the size of the image at path as far as its header
 // tells it quickly: for JPEG the displayed size, with width and height swapped
@@ -103,7 +119,7 @@ func readDimensions(path string, kind Kind) (int, int, error) {
 // thumbnails it makes, so that of thumb is used for formats other than JPEG.
 func displayedDimensions(path string, kind Kind, thumb string) (int, int, error) {
 	w, h, err := readDimensions(path, kind)
-	if err != nil || kind == KindJPG {
+	if err != nil || kind == KindJPG || thumb == "" {
 		return w, h, err
 	}
 	f, err := os.Open(thumb)
@@ -225,14 +241,14 @@ func tiffOrientation(t []byte) int {
 // pixels. macOS's sips reads every format ImageIO knows, HEIC and RAW
 // included, and keeps the orientation; elsewhere, and when sips fails, Go
 // decodes the formats it knows.
-func makeJPEG(src, dst string, kind Kind, size int) error {
+func makeJPEG(src, dst string, kind Kind, size, quality int) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
 	tmp := dst + ".tmp.jpg"
 	defer os.Remove(tmp)
 	if runtime.GOOS == "darwin" {
-		args := []string{"-s", "format", "jpeg", "-s", "formatOptions", "82"}
+		args := []string{"-s", "format", "jpeg", "-s", "formatOptions", strconv.Itoa(quality)}
 		// -Z scales small images up as well as large ones down.
 		if w, h, err := sipsDimensions(src); err != nil || max(w, h) > size {
 			args = append(args, "-Z", strconv.Itoa(size))
@@ -273,7 +289,7 @@ func makeJPEG(src, dst string, kind Kind, size int) error {
 	if err != nil {
 		return err
 	}
-	if err := jpeg.Encode(o, out, &jpeg.Options{Quality: 82}); err != nil {
+	if err := jpeg.Encode(o, out, &jpeg.Options{Quality: quality}); err != nil {
 		o.Close()
 		return err
 	}
@@ -290,9 +306,9 @@ type Swatch struct {
 }
 
 // extractPalette finds up to five distinct dominant colors of an image,
-// read from a small JPEG such as its thumbnail.
+// read from its thumbnail or a small original file.
 func extractPalette(r io.Reader) ([]Swatch, error) {
-	img, err := jpeg.Decode(r)
+	img, _, err := image.Decode(r)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +319,15 @@ func extractPalette(r io.Reader) ([]Swatch, error) {
 	total := 0.0
 	for y := b.Min.Y; y < b.Max.Y; y += step {
 		for x := b.Min.X; x < b.Max.X; x += step {
-			r, g, bl, _ := img.At(x, y).RGBA()
+			r, g, bl, alpha := img.At(x, y).RGBA()
+			if alpha < 0x8000 {
+				continue
+			}
+			if alpha < 0xffff {
+				r = min(r*0xffff/alpha, 0xffff)
+				g = min(g*0xffff/alpha, 0xffff)
+				bl = min(bl*0xffff/alpha, 0xffff)
+			}
 			r8, g8, b8 := r>>8, g>>8, bl>>8
 			k := int(r8>>5)<<6 | int(g8>>5)<<3 | int(b8>>5)
 			a := buckets[k]

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds Eagle for this Mac and installs it in /Applications (or
+# Builds Eagle and installs it in /Applications (or
 # ~/Applications when /Applications can't be written), replacing any copy
 # already there, then opens it.
 #
@@ -42,15 +42,12 @@ if [ ! -d node_modules ]; then
 fi
 
 echo "==> Building $name"
-# A local install needs neither the disk image nor notarization.
-bun run build -skip-dmg -skip-notarize
+# Releases are universal, and an installed copy only finds updates for the
+# platform it was built for, so a local install has to be universal too.
+# It needs neither the disk image nor notarization.
+platform=darwin-universal
+bun run build -platform darwin/universal -skip-dmg -skip-notarize
 
-arch=$(uname -m)
-case "$arch" in
-  arm64) platform=darwin-arm64 ;;
-  x86_64) platform=darwin-amd64 ;;
-  *) echo "Unsupported architecture: $arch" >&2; exit 1 ;;
-esac
 app="build/$platform/$name.app"
 if [ ! -d "$app" ]; then
   echo "The build didn't produce $app." >&2

@@ -29,6 +29,20 @@ func libraryOf(t *testing.T, root string) (*Library, *folderState) {
 		for range cap(l.work) {
 			l.work <- struct{}{}
 		}
+		l.mu.Lock()
+		if l.pruneTimer != nil {
+			l.pruneTimer.Stop()
+		}
+		if l.previewTrimTimer != nil {
+			l.previewTrimTimer.Stop()
+		}
+		if l.cacheTimer != nil {
+			l.cacheTimer.Stop()
+		}
+		if l.saveTimer != nil {
+			l.saveTimer.Stop()
+		}
+		l.mu.Unlock()
 	})
 	return l, f
 }
