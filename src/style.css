@@ -243,9 +243,8 @@ html:not(.mygo) .sidebar::before {
   width: 210px; height: 28px; padding: 0 8px;
   border-radius: 7px; background: var(--fill);
   color: var(--text-3);
-  transition: width 0.2s, box-shadow 0.15s, background 0.15s;
+  transition: box-shadow 0.15s, background 0.15s;
 }
-.search:focus-within, .search.filled { width: 250px; }
 .search:focus-within { background: var(--raised); box-shadow: 0 0 0 0.5px var(--hairline-strong), 0 0 0 3px color-mix(in srgb, var(--accent) 30%, transparent); }
 .search input { flex: 1; min-width: 0; border: 0; outline: 0; background: none; -webkit-user-select: text; user-select: text; }
 .search input::-webkit-search-cancel-button { display: none; }
@@ -858,7 +857,7 @@ dl.info dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; o
 /* The main column narrows with the window and the panels beside it. */
 @container (max-width: 860px) {
   .zoom { display: none; }
-  .search, .search:focus-within, .search.filled { width: 180px; }
+  .search { width: 180px; }
 }
 @container (max-width: 700px) {
   #sort span { display: none; }
